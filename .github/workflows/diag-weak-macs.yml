@@ -1,0 +1,22 @@
+name: diag weak macs
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-latest, macos-14, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 10
+    steps:
+      - run: |
+          echo "label=${{ matrix.label }}"
+          sw_vers
+          sysctl -n machdep.cpu.brand_string || true
+          sysctl -n hw.ncpu hw.memsize || true
+          df -h / | tail -1
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version || true

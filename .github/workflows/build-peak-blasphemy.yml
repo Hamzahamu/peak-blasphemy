@@ -1,14 +1,19 @@
 name: build peak blasphemy
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: weak Mac runner label
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-latest, macos-14, macos-15-intel, macos-26, xcode-27]
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       GAME: 010040801A4C8000
       CLASSIC: b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14
     steps:
@@ -16,11 +21,20 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: tools
+      - name: tools (weak Mac)
         run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string || true; sysctl -n hw.ncpu hw.memsize || true; df -h / | tail -1
+          ls /Applications | grep -i xcode || true
+          XC=$(ls -d /Applications/Xcode_27.2.app /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | head -1)
+          echo "selected Xcode: $XC"
+          test -n "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XC/Contents/Developer"
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
           python3 --version
-          brew install xcodegen zstd
+          command -v xcodegen >/dev/null || brew install xcodegen
+          command -v zstd >/dev/null || brew install zstd
           python3 -m pip install --break-system-packages fonttools || python3 -m pip install fonttools
       - name: inputs (private data repo release asset)
         env:
@@ -53,7 +67,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/work/build/ios"
           cd "$ENGINE"
-          DM_GAME="$GAME" IOSOUT="$RUNNER_TEMP/work/build/ios/dmsh_b" DMSH_TARGETS=ios J=3 \
+          DM_GAME="$GAME" IOSOUT="$RUNNER_TEMP/work/build/ios/dmsh_b" DMSH_TARGETS=ios J=2 \
             python3 dm/gfx/tools/dmsh_build.py "$RUNNER_TEMP/inputs/shader-pkg" "$RUNNER_TEMP/work/mac" \
             > "$RUNNER_TEMP/dmsh.log" 2>&1 || { tail -60 "$RUNNER_TEMP/dmsh.log"; exit 1; }
           tail -20 "$RUNNER_TEMP/dmsh.log"
