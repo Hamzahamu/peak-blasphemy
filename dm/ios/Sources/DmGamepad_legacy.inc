@@ -180,7 +180,7 @@ static void phone_motion_start(UIView *body) {
     if (!g_motion.deviceMotionAvailable) { LOG("front end: no device motion, the phone's gyro is not used"); return; }
     LOG("front end: the phone's gyro drives the controller's six-axis sensor %s", mode < 0 ? "while no controller supplies fresh motion" : "always (DM_PHONE_MOTION=1)");
     g_motion.deviceMotionUpdateInterval = 1.0 / 100;
-    if (@available(iOS 27.0, *)) { g_motion.deviceMotionBody = body; g_motion_body = YES; LOG("front end: the phone's motion comes in the pad view's frame (deviceMotionBody)"); }
+    if (@available(iOS 27.0, *)) { [g_motion setValue:body forKey:@"deviceMotionBody"]; g_motion_body = YES; LOG("front end: the phone's motion comes in the pad view's frame (deviceMotionBody)"); }
     NSOperationQueue *q = [NSOperationQueue new]; q.maxConcurrentOperationCount = 1;
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE)
     g_gyro_queue = q;
@@ -1169,7 +1169,7 @@ void dm_gamepad_classic_close(void) {
     g_pad_bindings = nil;
     [g_motion stopAccelerometerUpdates];
     [g_motion stopDeviceMotionUpdates];
-    if (@available(iOS 27.0, *)) g_motion.deviceMotionBody = nil;
+    if (@available(iOS 27.0, *)) [g_motion setValue:nil forKey:@"deviceMotionBody"];
     [g_accel_queue cancelAllOperations]; [g_gyro_queue cancelAllOperations];
     g_accel_queue = nil; g_gyro_queue = nil; g_motion = nil;
 }

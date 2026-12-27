@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 10
+OVERLAY_VERSION = 11
 
 
 def say(message):
@@ -199,6 +199,10 @@ def classic_engine(cache):
                 shutil.copyfile(REPO / src_rel, engine / dst_rel)
                 additions.append(engine / dst_rel)
             pad = 'dm/ios/Sources/DmGamepad.m'
+            # Xcode 26 SDK (weak macos-15) lacks the iOS 27 deviceMotionBody
+            # property: set it by KVC under the same @available guard.
+            replace(pad, 'g_motion.deviceMotionBody = body;',
+                    '[g_motion setValue:body forKey:@"deviceMotionBody"];')
             replace(pad, '@implementation DmGamepad {',
                     '@interface DmGamepad (PeakTouch)\n'
                     '- (CGRect)corner; - (CGRect)safe; - (CGFloat)u;\n'
