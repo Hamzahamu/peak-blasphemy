@@ -6,11 +6,32 @@ on:
         description: weak Mac runner label
         type: choice
         default: macos-15
-        options: [macos-15, macos-latest, macos-14, macos-15-intel, macos-26, xcode-27]
+        options: [macos-15, macos-latest, macos-15-intel, macos-26, macos-26-intel, xcode-27]
 permissions:
   contents: read
+concurrency:
+  group: peak-blasphemy-build
+  cancel-in-progress: false
 jobs:
+  prep:
+    # Linux prep (free, acquires): source-only scan and classic fetch proof,
+    # so weak Mac minutes are spent only on metallib compile + IPA packaging.
+    # No private inputs in this job; nothing derived is uploaded as artifact.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: source-only scan and prep proof
+        run: |
+          uname -a; python3 --version
+          test -f dm/games/010040801A4C8000/game.tsv
+          test -f scripts/ci_mac_build.sh
+          python3 -c "import yaml,sys; [yaml.safe_load(open(f)) for f in ['.github/workflows/build-peak-blasphemy.yml','codemagic.yaml','bitrise.yml']]; print('yaml ok')" || pip install pyyaml -q && python3 -c "import yaml; [yaml.safe_load(open(f)) for f in ['.github/workflows/build-peak-blasphemy.yml','codemagic.yaml','bitrise.yml']]; print('yaml ok')"
+          if git ls-files | grep -Ei '\.(ipa|nsp|xci|sav)$|(^|/)romfs\.(img|id)$|(^|/)prod\.keys$'; then echo 'private file tracked'; exit 1; fi
+          git fetch --depth 1 https://github.com/widmonstertony/nxnative.git b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14
+          echo prep-ok
   build:
+    needs: prep
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
     env:

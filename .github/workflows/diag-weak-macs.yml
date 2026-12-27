@@ -8,15 +8,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        label: [macos-latest, macos-14, macos-15-intel, macos-26]
+        label: [macos-26-intel, windows-latest]
     runs-on: ${{ matrix.label }}
     timeout-minutes: 10
     steps:
-      - run: |
+      - shell: bash
+        run: |
           echo "label=${{ matrix.label }}"
-          sw_vers
+          uname -a || true
+          sw_vers || true
           sysctl -n machdep.cpu.brand_string || true
           sysctl -n hw.ncpu hw.memsize || true
-          df -h / | tail -1
-          ls /Applications | grep -i xcode || true
+          df -h / | tail -1 || true
+          ls /Applications 2>/dev/null | grep -i xcode || true
           xcodebuild -version || true
+          echo diag-ok
