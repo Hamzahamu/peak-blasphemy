@@ -1,0 +1,16 @@
+# Never commit game data or private build inputs
+*.ipa
+*.zip
+*.rar
+*.7z
+*.nsp
+*.xci
+romfs.img
+romfs.id
+prod.keys
+*.keys
+private/
+data/
+saves/
+*.sav
+.DS_Store
