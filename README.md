@@ -10,6 +10,6 @@ Make peak blasphemy feel like a simple phone game on iPhone 11: tap the icon, go
 
 ## Current state
 
-Static inspection is complete. The proven iPhone 11 blocker is a Metal 4 requirement in the current build, so the next step is a legacy traditional-Metal source path. No iPhone 11 working claim is made until an on-device test with screenshot or video plus log proves it.
+Legacy traditional-Metal source path (no Metal 4), iOS 16.1, handheld default, BC textures transcoded to ASTC 4x4, every shader/pipeline built once on first launch and saved to a resumable disk cache, phone touch controls, cheap capped logs. Acceptance target: RAM peak under 1.5 GB on iPhone 11. No iPhone 11 working claim is made until an on-device test with screenshot or video plus log proves it.
 
 See `docs/PLAN.md`.
