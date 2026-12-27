@@ -12,7 +12,10 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: peak-blasphemy-build
+  # Per-runner group: parallel capacity lottery, one queued run per weak
+  # Mac label (macos-15/macos-26/macos-latest/xcode-27). First build job
+  # to acquire a runner wins; the watcher cancels the other queued runs.
+  group: peak-blasphemy-build-${{ inputs.runner || 'macos-15' }}
   cancel-in-progress: false
 jobs:
   prep:
