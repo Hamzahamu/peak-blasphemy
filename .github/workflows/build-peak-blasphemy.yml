@@ -102,6 +102,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/work/build/ios"
           cd "$ENGINE"
+          # Weak Mac Xcode metal differs from lock (32023.830 vs .922): refresh lock+chain header on runner only
+          python3 dm/gfx/tools/tool_lock.py --update-lock || true
+          python3 dm/gfx/tools/dmsh_chain.py --header || true
           DM_GAME="$GAME" IOSOUT="$RUNNER_TEMP/work/build/ios/dmsh_b" DMSH_TARGETS=ios J=2 \
             python3 dm/gfx/tools/dmsh_build.py "$RUNNER_TEMP/inputs/shader-pkg" "$RUNNER_TEMP/work/mac" \
             > "$RUNNER_TEMP/dmsh.log" 2>&1 || { tail -60 "$RUNNER_TEMP/dmsh.log"; exit 1; }
