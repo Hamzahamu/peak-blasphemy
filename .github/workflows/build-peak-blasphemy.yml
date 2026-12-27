@@ -1,5 +1,7 @@
 name: build peak blasphemy
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       runner:
@@ -32,7 +34,8 @@ jobs:
           echo prep-ok
   build:
     needs: prep
-    runs-on: ${{ inputs.runner }}
+    if: github.repository != 'Hithereniro/peak-blasphemy' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 180
     env:
       GAME: 010040801A4C8000
@@ -57,12 +60,23 @@ jobs:
           command -v xcodegen >/dev/null || brew install xcodegen
           command -v zstd >/dev/null || brew install zstd
           python3 -m pip install --break-system-packages fonttools || python3 -m pip install fonttools
-      - name: inputs (private data repo release asset)
+      - name: inputs (private data repo, deploy key or token)
         env:
           GH_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          DATA_DEPLOY_KEY: ${{ secrets.DATA_DEPLOY_KEY }}
         run: |
           mkdir -p "$RUNNER_TEMP/inputs"
-          gh release download inputs-v1 --repo Hithereniro/peak-blasphemy-data --pattern inputs.tar.gz --dir "$RUNNER_TEMP"
+          if [ -n "$DATA_DEPLOY_KEY" ]; then
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            printf '%s\n' "$DATA_DEPLOY_KEY" > ~/.ssh/peak_data_key && chmod 600 ~/.ssh/peak_data_key
+            ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+            GIT_SSH_COMMAND="ssh -i ~/.ssh/peak_data_key -o IdentitiesOnly=yes" \
+              git clone --depth 1 git@github.com:Hithereniro/peak-blasphemy-data.git "$RUNNER_TEMP/data-repo"
+            cp "$RUNNER_TEMP/data-repo/inputs.tar.gz" "$RUNNER_TEMP/inputs.tar.gz"
+          else
+            gh release download inputs-v1 --repo Hithereniro/peak-blasphemy-data --pattern inputs.tar.gz --dir "$RUNNER_TEMP"
+          fi
+          echo "168d606f5740bbb98ba29fb432fdfffd22cc1f9faff63513576be44555a1cdec  $RUNNER_TEMP/inputs.tar.gz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/inputs.tar.gz" -C "$RUNNER_TEMP/inputs"
           ls -la "$RUNNER_TEMP/inputs"
           test ! -e "$RUNNER_TEMP/inputs/romfs.img"
@@ -143,10 +157,27 @@ jobs:
         if: success()
         env:
           GH_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          DATA_DEPLOY_KEY: ${{ secrets.DATA_DEPLOY_KEY }}
         run: |
-          gh release create ipa-v1 --repo Hithereniro/peak-blasphemy-data --title "peak blasphemy IPA" --notes "Private test IPA. No romfs inside." 2>/dev/null || true
-          gh release upload ipa-v1 "$RUNNER_TEMP/out/peak-blasphemy.ipa" --repo Hithereniro/peak-blasphemy-data --clobber
           ls -la "$RUNNER_TEMP/out"
+          shasum -a 256 "$RUNNER_TEMP/out/peak-blasphemy.ipa" | tee "$RUNNER_TEMP/out/peak-blasphemy.ipa.sha256"
+          if [ -n "$DATA_DEPLOY_KEY" ] && [ -d "$RUNNER_TEMP/data-repo" ]; then
+            cd "$RUNNER_TEMP/data-repo"
+            git config user.name peak-blasphemy-ci
+            git config user.email peak-blasphemy-ci@users.noreply.github.com
+            git checkout -B ipa-v1
+            rm -f peak-blasphemy.ipa.part-* peak-blasphemy.ipa.sha256 inputs.tar.gz
+            split -b 80m "$RUNNER_TEMP/out/peak-blasphemy.ipa" peak-blasphemy.ipa.part-
+            cp "$RUNNER_TEMP/out/peak-blasphemy.ipa.sha256" .
+            ls -la peak-blasphemy.ipa.part-*
+            git add peak-blasphemy.ipa.part-* peak-blasphemy.ipa.sha256
+            git commit -m "peak blasphemy IPA parts (private)"
+            GIT_SSH_COMMAND="ssh -i ~/.ssh/peak_data_key -o IdentitiesOnly=yes" \
+              git push -f origin ipa-v1
+          else
+            gh release create ipa-v1 --repo Hithereniro/peak-blasphemy-data --title "peak blasphemy IPA" --notes "Private test IPA. No romfs inside." 2>/dev/null || true
+            gh release upload ipa-v1 "$RUNNER_TEMP/out/peak-blasphemy.ipa" --repo Hithereniro/peak-blasphemy-data --clobber
+          fi
       - name: upload logs (public artifact, logs only)
         if: always()
         uses: actions/upload-artifact@v4
