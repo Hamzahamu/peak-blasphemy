@@ -1,0 +1,21 @@
+name: diag runners
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo linux-ok && uname -a
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - run: |
+          echo mac-ok
+          sw_vers
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version || true
+          ls /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs 2>/dev/null || true
