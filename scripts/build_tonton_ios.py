@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 11
+OVERLAY_VERSION = 12
 
 
 def say(message):
@@ -82,6 +82,20 @@ def classic_engine(cache):
                 'companion_audit=()\n'
                 '    if [ "${DM_IOS_RENDERER:-legacy}" = legacy ]; then companion_audit=(--legacy-audit "$W/legacy-resource-audit.json"); fi\n'
                 '    ' + companion_call + ' ${companion_audit[@]+"${companion_audit[@]}"}')
+            # peak blasphemy slim IPA: ROMFS is a shader-marker folder, so
+            # the classic script writes no romfs.id and verify fails
+            # (run 52150711194). Pack the privately supplied identity file
+            # (DM_ROMFS_ID_FILE) instead, exactly as this repo's
+            # dm/ios/tools/build_ipa.sh already does.
+            romfs_id_anchor = ('    MAPS=("$P/romfs.id=$O/romfs.id"); t "game files identity: $(cat "$O/romfs.id")"\n'
+                               '  fi\n')
+            if pack_text.count(romfs_id_anchor) != 1:
+                raise ValueError('Classic romfs.id packaging moved')
+            pack_text = pack_text.replace(romfs_id_anchor,
+                '    MAPS=("$P/romfs.id=$O/romfs.id"); t "game files identity: $(cat "$O/romfs.id")"\n'
+                '  elif [ -n "${DM_ROMFS_ID_FILE:-}" ] && [ -f "$DM_ROMFS_ID_FILE" ]; then\n'
+                '    MAPS=("$P/romfs.id=$DM_ROMFS_ID_FILE"); t "game files identity: $(cat "$DM_ROMFS_ID_FILE")"\n'
+                '  fi\n')
             pack.write_text(pack_text.replace(marker, hook + marker))
             # The fixture compiles the production project without proprietary data.
             fixture = engine / 'dm/ios/tools/build_smoke.py'
