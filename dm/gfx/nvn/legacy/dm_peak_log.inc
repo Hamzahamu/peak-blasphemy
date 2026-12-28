@@ -44,6 +44,21 @@ static void dm_peak_rt_note(id<MTLTexture> mt) {
     CFSetAddValue(rt_set, (__bridge const void *)root);
     pthread_mutex_unlock(&g_pk_rt_mu);
 }
+// True when this texture (or its parent root) has actually been used as
+// a pass attachment. Texcache uses it as an evict/registration guard: a
+// hash-proven asset that later becomes a render target must never be
+// evicted back to its asset bytes. Observe-only set, same as the note.
+static int dm_peak_rt_tagged(id<MTLTexture> mt) {
+    if (!mt) return 0;
+    id<MTLTexture> root = mt;
+    while (root.parentTexture) root = root.parentTexture;
+    pthread_mutex_lock(&g_pk_rt_mu);
+    int r = g_pk_rt_set_raw &&
+        CFSetContainsValue((CFMutableSetRef)g_pk_rt_set_raw,
+                           (__bridge const void *)root);
+    pthread_mutex_unlock(&g_pk_rt_mu);
+    return r;
+}
 static int dm_peak_log_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_PEAK_LOG"); on = !(e && !strcmp(e, "0")); }
@@ -141,8 +156,12 @@ static uint64_t pk_footprint_mb(void) {
 }
 // ---- RAM guard: purge only reclaimable caches that exist in code.
 // Ghost table (dead-serial textures, ring of NGHOST=512, oldest evicted
-// on insert in tex_put): drop all but the newest 64, same obj_drop the
-// ring eviction uses, under g_smu as tex_put does. Deferred releases:
+// on insert in tex_put): pressure purge drops all but the newest 1
+// (test5: ghost=36MB/4 constant, keep-64 purged 0 in 25/25 purges),
+// same obj_drop the ring eviction uses, under g_smu as tex_put does.
+// A purged ghost that resolves again recreates through the normal path;
+// purge count + bytes are logged so a recreate stall is visible.
+// Deferred releases:
 // defer_drain() only frees fence-completed objects, as submission
 // begin already does. No shader/texture-quality/gameplay change; the
 // shader cache and CPU decode cache have no safe purge owner here
@@ -159,14 +178,21 @@ static void dm_peak_pressure_purge(const char *reason, int force) {
     unsigned long def0 = (unsigned long)(g_deferred ? g_deferred.count : 0);
     pthread_mutex_unlock(&g_deferred_mu);
     unsigned purged = 0; unsigned ghost0 = 0, ghost1 = 0;
+    uint64_t ghost_purged_bytes = 0;
     pthread_mutex_lock(&g_smu);
     ghost0 = g_ghost.n;
-    for (unsigned i = 0; i + 64 < NGHOST; i++) {   // oldest first, keep newest 64
+    for (unsigned i = 0; i + 1 < NGHOST; i++) {   // oldest first, keep newest 1
         unsigned idx = (g_ghost_next + i) % NGHOST;
         uint64_t serial = g_ghost_ring[idx];
         if (!serial) continue;
         id ev = hm_get_id(&g_ghost, &serial);
-        if (ev) obj_drop(ev);
+        if (ev) {
+            id<MTLTexture> gt = [ev isKindOfClass:[NvPkg class]]
+                ? ((NvPkg *)ev)->tex : (id<MTLTexture>)ev;
+            if (gt && [gt conformsToProtocol:@protocol(MTLTexture)])
+                ghost_purged_bytes += gt.allocatedSize;
+            obj_drop(ev);
+        }
         hm_del_id(&g_ghost, &serial);
         g_ghost_ring[idx] = 0; purged++;
     }
@@ -189,10 +215,11 @@ static void dm_peak_pressure_purge(const char *reason, int force) {
     unsigned long def1 = (unsigned long)(g_deferred ? g_deferred.count : 0);
     pthread_mutex_unlock(&g_deferred_mu);
     MLOG("[peak-pressure] t=%.3fs purge reason=%s footprint=%llu->%lluMB avail=%llu->%lluMB "
-         "ghost=%u->%u purged=%u deferred=%lu->%lu",
+         "ghost=%u->%u purged=%u ghost_purged=%lluMB ghost_keep=1 deferred=%lu->%lu",
          (now - g_bp_t0) / 1e9, reason, (unsigned long long)fp0,
          (unsigned long long)pk_footprint_mb(), (unsigned long long)av0,
-         (unsigned long long)pk_avail_mb(), ghost0, ghost1, purged, def0, def1);
+         (unsigned long long)pk_avail_mb(), ghost0, ghost1, purged,
+         (unsigned long long)(ghost_purged_bytes >> 20), def0, def1);
     dm_peak_crumb("pressure purge %s ghost %u->%u avail %lluMB", reason,
                   ghost0, ghost1, (unsigned long long)pk_avail_mb());
     fflush(stderr);

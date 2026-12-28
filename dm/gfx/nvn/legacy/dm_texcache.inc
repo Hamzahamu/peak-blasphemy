@@ -51,8 +51,11 @@
 // hash (SHA-256) to a manifest row whose cache file exists, with matching
 // width/height/mips and a supported Unity format (RGBA32/Alpha8, 2D,
 // one image). Anything else (render targets, swapchain, CPU-written /
-// packaged-dirty, linear/buffer views, BC, image/compressible flags,
-// GPU-written content with no initial guest bytes) is never registered
+// packaged-dirty, linear/buffer views, BC, IMAGE/linear/sparse/display/
+// video flags, GPU-written or RT-tagged content) is never registered.
+// COMPRESSIBLE alone (test5 flags=667/735) is let through to that same
+// hash proof only, with GPU-written/RT-tagged evict skips;
+// DM_TEXCACHE_FLAGS=old restores the old merged gate.
 // and never evicted by this module: guest-owned live textures are not
 // dropped on a guess. Eviction removes the alias+serial registrations
 // only if they still point at the registered MTLTexture, bumps g_ser_gen
@@ -101,9 +104,18 @@ typedef struct {
     // hits + already must sum to attempts; the watcher prints the sum check.
     uint64_t att_ordinary, att_packaged, att_shared, att_have;
     uint64_t r_no_mem, r_target, r_format, r_flags, r_cpu_written;
+    // Per-flag split of the flags bucket (test5: flags=667/735 merged
+    // proved nothing about which flag). Presence counts among rejected
+    // attempts; a texture with two bad flags counts in both, r_flags
+    // stays the attempt count so reasons still sum to attempts.
+    uint64_t r_flag_image, r_flag_compressible, r_flag_linear;
+    uint64_t r_flag_linear_rt, r_flag_sparse, r_flag_display, r_flag_video;
+    uint64_t compressible_relaxed;   // COMPRESSIBLE-only attempts let through to hash proof
+    uint64_t r_gpu_written, r_rt_tagged;
     uint64_t r_size_not_candidate, r_hash_no_match, r_wh_mismatch;
     uint64_t r_padded_source, r_already, r_disabled;
     uint64_t evict_skipped_gpu_written, evict_skipped_dirty, evict_skipped_holder;
+    uint64_t evict_skipped_rt, enforce_over_cap;
     uint64_t periodic_enforces, periodic_evict_bytes;
 } dm_texcache_stats;
 static dm_texcache_stats g_tc_stats;
@@ -868,6 +880,9 @@ static void dm_texcache_build_and_warm(void) {
 
 // ---- resident registry + capped LRU (cache-proven textures only) ----
 static int dm_tc_guest_hash_matches(const tex_t *, const char *);
+// Defined in dm_peak_log.inc (included after this file): true when the
+// texture root has actually been used as a pass attachment.
+static int dm_peak_rt_tagged(id<MTLTexture>);
 typedef struct {
     uint64_t serial;
     alias_key ak;
@@ -959,6 +974,14 @@ static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char
             victim->last_frame = frame;
             continue;
         }
+        // Never evict a texture actually used as a render target, even
+        // if it registered as a hash-proven asset first (COMPRESSIBLE
+        // relax): attachment use means the GPU result is the content.
+        if (dm_peak_rt_tagged(mt)) {
+            g_tc_stats.evict_skipped_rt++;
+            victim->last_frame = frame;
+            continue;
+        }
         if (victim->packaged) {
             // Packaged/CPU-written: guest storage is ground truth and may
             // have changed since registration. Re-verify the guest hash
@@ -1026,6 +1049,22 @@ static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char
                  (unsigned long long)(g_tc_stats.resident_bytes >> 20),
                  (unsigned long long)(limit >> 20),
                  (unsigned long long)g_tc_stats.evictions);
+    }
+    if (g_tc_stats.resident_bytes > limit) {
+        // Cap could not be reached (every victim GPU-written/RT-tagged/
+        // holder/dirty/keep/this-frame). Counted + logged, never silent:
+        // resident<=cap is the claim, this line is its exception proof.
+        g_tc_stats.enforce_over_cap++;
+        static unsigned over_logged;
+        if (over_logged++ < 8 || g_tc_stats.enforce_over_cap % 64 == 0)
+            MLOG("[texcache] enforce over cap why=%s resident=%lluMB cap=%lluMB over_cap=%llu evict_skipped gpu_written=%llu rt=%llu dirty=%llu holder=%llu",
+                 why, (unsigned long long)(g_tc_stats.resident_bytes >> 20),
+                 (unsigned long long)(limit >> 20),
+                 (unsigned long long)g_tc_stats.enforce_over_cap,
+                 (unsigned long long)g_tc_stats.evict_skipped_gpu_written,
+                 (unsigned long long)g_tc_stats.evict_skipped_rt,
+                 (unsigned long long)g_tc_stats.evict_skipped_dirty,
+                 (unsigned long long)g_tc_stats.evict_skipped_holder);
     }
 }
 static void dm_texcache_pressure(int percent) {   // 50 avail<150MB, 25 memory warning
@@ -1185,12 +1224,69 @@ static int dm_texcache_try_register(const tex_t *t, id<MTLTexture> mt, int branc
     if (t->d.samples > 1 || fmt_compressed(t->d.format) || fmt_depth(t->d.format)) {
         dm_tc_count_miss(&g_tc_stats.r_format); return 0;
     }
-    if (t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE |
-                      NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
-                      NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_DISPLAY |
-                      NVN_TEXTURE_FLAGS_VIDEO_DECODE)) {
-        dm_tc_count_miss(&g_tc_stats.r_flags); return 0;
+    // Flags gate, split per flag (test5: flags=667/735, registered=0,
+    // hash_no_match only 9 -- the merged bucket hid which flag).
+    // COMPRESSIBLE alone is relaxed to the hash proof below, and only
+    // there: classic code treats COMPRESSIBLE as a render-target marker
+    // (legacy_initial_content refuses it), so registration still needs
+    // deswizzled guest bytes hashing to a manifest row + exact-linear
+    // w/h/mips + cache file on disk, and eviction still skips
+    // GPU-written and RT-tagged textures. A true render target has no
+    // asset bytes to hash-match and stays unregistered. IMAGE
+    // (shader-write) and every other flag stay rejected, always.
+    // DM_TEXCACHE_FLAGS=old restores the merged gate exactly.
+    {
+        uint32_t fl = t->d.flags;
+        uint32_t bad = fl & (NVN_TEXTURE_FLAGS_IMAGE |
+                             NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
+                             NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_DISPLAY |
+                             NVN_TEXTURE_FLAGS_VIDEO_DECODE);
+        int compressible = (fl & NVN_TEXTURE_FLAGS_COMPRESSIBLE) != 0;
+        const char *fe = getenv("DM_TEXCACHE_FLAGS");
+        int flags_old = fe && !strcmp(fe, "old");
+        if (bad || (compressible && flags_old)) {
+            pthread_mutex_lock(&g_tc_mu);
+            if (fl & NVN_TEXTURE_FLAGS_IMAGE) g_tc_stats.r_flag_image++;
+            if (compressible) g_tc_stats.r_flag_compressible++;
+            if (fl & NVN_TEXTURE_FLAGS_LINEAR) g_tc_stats.r_flag_linear++;
+            if (fl & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) g_tc_stats.r_flag_linear_rt++;
+            if (fl & NVN_TEXTURE_FLAGS_SPARSE) g_tc_stats.r_flag_sparse++;
+            if (fl & NVN_TEXTURE_FLAGS_DISPLAY) g_tc_stats.r_flag_display++;
+            if (fl & NVN_TEXTURE_FLAGS_VIDEO_DECODE) g_tc_stats.r_flag_video++;
+            pthread_mutex_unlock(&g_tc_mu);
+            static unsigned flag_logged;
+            if (flag_logged++ < 8)
+                MLOG("[texcache] flags reject branch=%d ser=%llu flags=%#x %ux%u fmt=%#x (per-flag buckets in [peak-ram])",
+                     branch, (unsigned long long)t->serial, fl,
+                     t->d.width, t->d.height, t->d.format);
+            dm_tc_count_miss(&g_tc_stats.r_flags); return 0;
+        }
+        if (compressible) {
+            // Relaxed only with every guard: guest bytes readable (not
+            // CPU_NO_ACCESS/VIRTUAL pool), not GPU-written, not already
+            // used as a render target. Hash proof below decides.
+            if ((t->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS |
+                                   NVN_MEMORY_POOL_FLAGS_VIRTUAL)) ||
+                gpu_tex_written(t->serial) || dm_peak_rt_tagged(mt)) {
+                pthread_mutex_lock(&g_tc_mu);
+                g_tc_stats.r_flag_compressible++;
+                pthread_mutex_unlock(&g_tc_mu);
+                dm_tc_count_miss(&g_tc_stats.r_flags); return 0;
+            }
+            pthread_mutex_lock(&g_tc_mu);
+            g_tc_stats.compressible_relaxed++;
+            pthread_mutex_unlock(&g_tc_mu);
+            static unsigned relaxed_logged;
+            if (relaxed_logged++ < 8)
+                MLOG("[texcache] compressible_relaxed branch=%d ser=%llu flags=%#x %ux%u fmt=%#x: hash proof decides",
+                     branch, (unsigned long long)t->serial, fl,
+                     t->d.width, t->d.height, t->d.format);
+        }
     }
+    // GPU-written / RT-tagged content is never cache-proven, any flags:
+    // the disk cache holds asset bytes, not the GPU result.
+    if (gpu_tex_written(t->serial)) { dm_tc_count_miss(&g_tc_stats.r_gpu_written); return 0; }
+    if (dm_peak_rt_tagged(mt)) { dm_tc_count_miss(&g_tc_stats.r_rt_tagged); return 0; }
     // Ordinary branch keeps the old cpu-written exclusion (packaged branch
     // is where CPU-written textures legitimately register, with evict-time
     // guest re-verify). has_layout textures only reach here packaged.

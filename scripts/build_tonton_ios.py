@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 22
+OVERLAY_VERSION = 23
 
 
 def say(message):
@@ -398,6 +398,47 @@ def classic_engine(cache):
             shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/nvn_pipeline_cache.m',
                             engine / 'dm/gfx/nvn/nvn_pipeline_cache.m')
             additions.append(engine / 'dm/gfx/nvn/nvn_pipeline_cache.m')
+            # Header copy too: quarantined counter + CACHE_ABI accessor
+            # (test5 archive quarantine; bake identity folds the ABI in).
+            shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/nvn_pipeline_cache.h',
+                            engine / 'dm/gfx/nvn/nvn_pipeline_cache.h')
+            additions.append(engine / 'dm/gfx/nvn/nvn_pipeline_cache.h')
+            # Single log only (Hamza order, test5): no previous-1..4, no
+            # log.prev, no Logs/Crashes archive. Existing old generations
+            # are removed idempotently at every boot; freopen("w") below
+            # truncates log.txt itself, untouched so the handler-install
+            # replace still matches exactly once. A log problem must
+            # never block boot (classic returned 0 on archive failure).
+            replace('dm/ios/Sources/main.m',
+                    '    // Log: the host only writes to stderr; redirect it to Documents/log.txt (the previous one is kept as log.prev.txt), retrieve it from the Files app when something goes wrong\n'
+                    '    NSString *log = [doc stringByAppendingPathComponent:@"log.txt"], *prev = [doc stringByAppendingPathComponent:@"log.prev.txt"];\n'
+                    '    // Keep a bounded history across repeated launches: the report being\n'
+                    '    // investigated must survive the player\'s attempts to reopen the game.\n'
+                    '    NSString *history = [doc stringByAppendingPathComponent:@"Logs"];\n'
+                    '    [fm createDirectoryAtPath:history withIntermediateDirectories:YES attributes:nil error:nil];\n'
+                    '    // Do not rotate away the evidence if a crash archive could not be made.\n'
+                    '    if (!dm_archive_crash_log(log, history) || !dm_archive_crash_log(prev, history)) {\n'
+                    '        NSLog(@"[RED] boot: cannot preserve crash log; existing reports retained");\n'
+                    '        return 0;\n'
+                    '    }\n'
+                    '    if ([fm fileExistsAtPath:prev]) {\n'
+                    '        NSString *last = [history stringByAppendingPathComponent:@"previous-4.txt"];\n'
+                    '        [fm removeItemAtPath:last error:nil];\n'
+                    '        for (int i = 3; i >= 1; i--) {\n'
+                    '            NSString *a = [history stringByAppendingPathComponent:[NSString stringWithFormat:@"previous-%d.txt", i]];\n'
+                    '            NSString *b = [history stringByAppendingPathComponent:[NSString stringWithFormat:@"previous-%d.txt", i + 1]];\n'
+                    '            [fm moveItemAtPath:a toPath:b error:nil];\n'
+                    '        }\n'
+                    '        [fm moveItemAtPath:prev toPath:[history stringByAppendingPathComponent:@"previous-1.txt"] error:nil];\n'
+                    '    }\n'
+                    '    [fm moveItemAtPath:log toPath:prev error:nil];\n',
+                    '    // Log: single current log only (peak blasphemy order):\n'
+                    '    // Documents/log.txt, truncated each launch. No log.prev,\n'
+                    '    // no Logs/previous-1..4, no Logs/Crashes; stale generations\n'
+                    '    // from older builds are removed here, idempotently.\n'
+                    '    NSString *log = [doc stringByAppendingPathComponent:@"log.txt"];\n'
+                    '    [fm removeItemAtPath:[doc stringByAppendingPathComponent:@"log.prev.txt"] error:nil];\n'
+                    '    [fm removeItemAtPath:[doc stringByAppendingPathComponent:@"Logs"] error:nil];\n')
             replace(legacy_renderer,
                     '        for (NSString *line in rows) {\n'
                     '            prepare_foreground_wait();\n'
@@ -436,6 +477,7 @@ def classic_engine(cache):
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);',
                     '    if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
+                    '    fprintf(stderr, "[peak] single-log Documents/log.txt only: no log.prev, no Logs/previous, no crash archive\\n");\n'
                     '    dm_peak_install_handlers();   // peak: exception + memory-warning logging/purge')
             # primitive_id fallback entry (main0_p, built by dmsh_build below)
             replace(legacy_renderer,

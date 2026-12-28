@@ -134,15 +134,18 @@ static NSString *dm_bake_digest(NSData *data) {
 static NSString *dm_bake_identity(NSString *pairs_path) {
     char osbuild[128] = {0}; size_t size = sizeof osbuild;
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
-    // bake-v4: identity also covers the texture manifest hash and the
-    // disk-cache format version, so a new manifest or cache format
-    // rebakes instead of skipping on a stale checkpoint. Saves untouched.
-    NSString *raw = [NSString stringWithFormat:@"bake-v4\t%s\t%s\t%llu\t%s\t%@\t%@\t%@\t%d",
+    // bake-v5: identity also covers the texture manifest hash, the
+    // disk-cache format version, and the pipeline archive CACHE_ABI
+    // (test5 audit: an ABI bump alone could skip the bake with an empty
+    // archive and compile on arrival). Any change rebakes instead of
+    // skipping on a stale checkpoint. Saves untouched.
+    NSString *raw = [NSString stringWithFormat:@"bake-v5\t%s\t%s\t%llu\t%s\t%@\t%@\t%@\t%d\t%s",
         DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
         (unsigned long long)g_dev.registryID, osbuild,
         dm_bake_digest([NSData dataWithContentsOfFile:g_shmap_path]),
         dm_bake_digest([NSData dataWithContentsOfFile:pairs_path]),
-        dm_texcache_manifest_digest(), dm_texcache_cache_version()];
+        dm_texcache_manifest_digest(), dm_texcache_cache_version(),
+        nvn_cache_abi()];
     return dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
@@ -318,6 +321,30 @@ static void dm_bake_run(void) {
         if (!ctxp->file) MLOG("[RED] [bake] checkpoint unavailable at %s: bake runs but cannot resume", path.UTF8String);
     } else MLOG("[RED] [bake] no DM_SAVE: checkpoint unavailable, bake runs but cannot resume");
 
+    // Checkpoint skip is honest only if the archive it claims persisted
+    // is actually loaded from disk. Identity now folds CACHE_ABI in,
+    // but a deleted/rejected archive dir must also rebake, not skip in
+    // ~2s and compile on arrival (test5 building-persistence rule).
+    if (ctxp->done_ok.count) {
+        nvn_cache_status acs; nvn_cache_snapshot(&acs);
+        if (!acs.disabled && !acs.loaded) {
+            MLOG("[RED] [bake] checkpoint claims %lu ok but archive loaded=0 "
+                 "(abi=%s): discarding resume, rebaking the whole set",
+                 (unsigned long)ctxp->done_ok.count, nvn_cache_abi());
+            [ctxp->done_ok removeAllObjects];
+            [ctxp->done_fail removeAllObjects];
+            if (path) {
+                if (ctxp->file) { @try { [ctxp->file closeFile]; } @catch (NSException *e) {} ctxp->file = nil; }
+                [[NSString stringWithFormat:@"# identity\t%@\n", identity]
+                    writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
+                [ctxp->file seekToEndOfFile];
+            }
+        } else {
+            MLOG("[bake] checkpoint resume archive loaded=%d abi=%s: second-launch skip is persisted",
+                 acs.loaded, nvn_cache_abi());
+        }
+    }
     int workers = dm_bake_workers();
     NSMutableDictionary<NSString *, NvShader *> *keep = [NSMutableDictionary dictionary];
     pthread_mutex_t keep_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -550,10 +577,11 @@ static void dm_bake_run(void) {
              atomic_load(&ctxp->can_fail), atomic_load(&ctxp->invalid),
              atomic_load(&ctxp->can_fail) ? "incomplete" : "built-canonical");
         { nvn_cache_status acs; nvn_cache_snapshot(&acs);
-          MLOG("[peak-coverage] category=pipelines_archive archive_hits=%llu archive_misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d disabled=%d status=%s checkpoint_ok_only_if_persisted=1 missing_list=Documents/dm_bake_checkpoint.tsv",
+          MLOG("[peak-coverage] category=pipelines_archive archive_hits=%llu archive_misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d quarantined=%llu abi=%s disabled=%d status=%s checkpoint_ok_only_if_persisted=1 missing_list=Documents/dm_bake_checkpoint.tsv",
                (unsigned long long)acs.hits, (unsigned long long)acs.misses,
                (unsigned long long)acs.bypassed, (unsigned long long)acs.added,
-               (unsigned long long)acs.saved, acs.write_failed, acs.disabled,
+               (unsigned long long)acs.saved, acs.write_failed,
+               (unsigned long long)acs.quarantined, nvn_cache_abi(), acs.disabled,
                (!acs.disabled && !acs.write_failed && acs.saved >= acs.added)
                    ? "persisted" : "incomplete-not-persisted");
           MLOG("[peak-coverage] category=pipelines_runtime runtime_miss_logging=armed runtime_misses=%llu status=non-claim-exact-runtime-descriptors-not-enumerable-pre-draw any-gameplay-archive-miss-logged-as-coverage-failure-with-identity",
@@ -562,7 +590,7 @@ static void dm_bake_run(void) {
              census[5], atomic_load(&ctxp->compute_ok) + atomic_load(&ctxp->compute_skip),
              atomic_load(&ctxp->compute_fail), atomic_load(&ctxp->compute_skip),
              atomic_load(&ctxp->compute_fail) ? "incomplete" : "built");
-        MLOG("[peak-coverage] category=pipelines_warm_seed total=229 enumerated=%u done=%u failed=%u skipped=%u status=%s reason=recorded-exact-descriptors-archive",
+        MLOG("[peak-coverage] category=pipelines_warm_seed total=229 enumerated=%u done=%u failed=%u skipped=%u status=%s reason=recorded-exact-descriptors-archive warm_failures_counted_honestly=1 warm_failures_poison_archive=0",
              warm_seed_total, warm_seed_done, warm_seed_failed, warm_seed_skipped,
              warm_seed_failed ? "incomplete" : "built");
         MLOG("[peak-coverage] category=textures total=4211 in_bundles=4158 built=%llu failed=%llu skipped=%llu "
@@ -648,8 +676,9 @@ static void dm_bake_run(void) {
              cs.added, cs.saved, cs.write_failed,
              moved ? "invalidated" : "could not be invalidated");
     } else if (path && !cs.disabled) {
-        MLOG("[bake] checkpoint persisted: archive saved=%llu added=%llu write_failed=0; "
-             "next launch skip is honest", cs.saved, cs.added);
+        MLOG("[bake] checkpoint persisted: archive saved=%llu added=%llu write_failed=0 quarantined=%llu abi=%s; "
+             "next launch skip is honest", cs.saved, cs.added, cs.quarantined,
+             nvn_cache_abi());
     }
     dm_bake_ram("after", 0);
     atomic_store(&g_bake_gate_done, 1);   // gameplay archive misses now log as coverage failures
@@ -904,6 +933,7 @@ static void dm_peak_watch_stat(unsigned long long frame) {
             uint64_t reasons = tc.hits + tc.r_already + tc.r_no_mem + tc.r_target +
                 tc.r_format + tc.r_flags + tc.r_cpu_written + tc.r_size_not_candidate +
                 tc.r_hash_no_match + tc.r_wh_mismatch + tc.r_padded_source +
+                tc.r_gpu_written + tc.r_rt_tagged +
                 tc.cache_missing + tc.r_disabled;
             // Archive shard file bytes (small directory, capped scan).
             uint64_t archive_bytes = 0; unsigned archive_files = 0;
@@ -970,9 +1000,10 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  cs.write_failed, cs.loaded);
             MLOG("[peak-ram] seq=%llu texcache attempts=%llu (ordinary=%llu packaged=%llu shared=%llu have=%llu) "
                  "registered_hits=%llu already=%llu reasons no_mem=%llu target=%llu format=%llu flags=%llu cpu_written=%llu "
-                 "size_not_candidate=%llu hash_no_match=%llu wh_mismatch=%llu padded_source=%llu cache_missing=%llu disabled=%llu "
+                 "size_not_candidate=%llu hash_no_match=%llu wh_mismatch=%llu padded_source=%llu gpu_written=%llu rt_tagged=%llu cache_missing=%llu disabled=%llu "
+                 "flag_image=%llu flag_compressible=%llu flag_linear=%llu flag_linear_rt=%llu flag_sparse=%llu flag_display=%llu flag_video=%llu compressible_relaxed=%llu "
                  "reasons_sum=%llu attempts_sum_ok=%d resident=%lluMB/%llu cap=%lluMB coverage_pct=%llu "
-                 "evictions=%llu evict_skipped gpu_written=%llu dirty=%llu holder=%llu periodic_enforces=%llu periodic_evict=%lluMB "
+                 "evictions=%llu evict_skipped gpu_written=%llu rt=%llu dirty=%llu holder=%llu enforce_over_cap=%llu periodic_enforces=%llu periodic_evict=%lluMB "
                  "reloads=%llu reload_max=%llums stall8=%llu spare_trim=%lluMB staging_trim=%lluMB",
                  (unsigned long long)ram_seq, (unsigned long long)att,
                  (unsigned long long)tc.att_ordinary, (unsigned long long)tc.att_packaged,
@@ -985,8 +1016,18 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  (unsigned long long)tc.r_hash_no_match,
                  (unsigned long long)tc.r_wh_mismatch,
                  (unsigned long long)tc.r_padded_source,
+                 (unsigned long long)tc.r_gpu_written,
+                 (unsigned long long)tc.r_rt_tagged,
                  (unsigned long long)tc.cache_missing,
                  (unsigned long long)tc.r_disabled,
+                 (unsigned long long)tc.r_flag_image,
+                 (unsigned long long)tc.r_flag_compressible,
+                 (unsigned long long)tc.r_flag_linear,
+                 (unsigned long long)tc.r_flag_linear_rt,
+                 (unsigned long long)tc.r_flag_sparse,
+                 (unsigned long long)tc.r_flag_display,
+                 (unsigned long long)tc.r_flag_video,
+                 (unsigned long long)tc.compressible_relaxed,
                  (unsigned long long)reasons, att == reasons,
                  (unsigned long long)(tc.resident_bytes >> 20),
                  (unsigned long long)tc.resident_n,
@@ -994,14 +1035,44 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  (unsigned long long)(root_tex ? tc.resident_bytes * 100 / root_tex : 0),
                  (unsigned long long)tc.evictions,
                  (unsigned long long)tc.evict_skipped_gpu_written,
+                 (unsigned long long)tc.evict_skipped_rt,
                  (unsigned long long)tc.evict_skipped_dirty,
                  (unsigned long long)tc.evict_skipped_holder,
+                 (unsigned long long)tc.enforce_over_cap,
                  (unsigned long long)tc.periodic_enforces,
                  (unsigned long long)(tc.periodic_evict_bytes >> 20),
                  (unsigned long long)tc.reloads, (unsigned long long)tc.reload_max_ms,
                  (unsigned long long)tc.reload_stall8,
                  (unsigned long long)(tc.spare_trim_bytes >> 20),
                  (unsigned long long)(tc.staging_trim_bytes >> 20));
+            // Non-Metal slice, counters only (no VM walk, no malloc zone
+            // stats -- test4 hang). footprint-Metal is the clean split;
+            // unnamed_footprint above overlaps Metal and must not be
+            // added to it. Named non-Metal MB from cheap counters is
+            // honestly ~0: shader/pso/archive/texcache-registry are
+            // counts/disk, logged as such. Remainder stays explicit.
+            {
+                int64_t non_metal = (int64_t)fp - (int64_t)gpu;
+                MLOG("[peak-ram] seq=%llu non_metal=%lldMB footprint=%lluMB metal=%lluMB "
+                     "fp_named_parts root_tex=%llu staging=%llu arenas=%llu c1_banks=%llu "
+                     "counters shader_cache=%lu pso=%u pso_fail=%u texcache_registered=%llu archive_disk=%lluMB/%u quarantined=%llu "
+                     "pool_accounting resident=%llu nonresident=%llu double_count_risk=guest-pages-in-footprint-and-metal "
+                     "unnamed_non_metal=%lldMB unnamed_explained=guest-unity-heap+guest-pools+fmod+bundle-decompress+code+stacks+gpu-driver counters_only=1 vm_walk=0 malloc_stats=0",
+                     (unsigned long long)ram_seq, (long long)(non_metal >> 20),
+                     (unsigned long long)(fp >> 20), (unsigned long long)(gpu >> 20),
+                     (unsigned long long)(root_tex >> 20),
+                     (unsigned long long)(staging >> 20),
+                     (unsigned long long)(arenas >> 20),
+                     (unsigned long long)(c1_banks >> 20),
+                     (unsigned long)(g_shcache ? g_shcache.count : 0),
+                     g_pso.n, g_pso_fail.n,
+                     (unsigned long long)tc.registered_n,
+                     (unsigned long long)(archive_bytes >> 20), archive_files,
+                     (unsigned long long)cs.quarantined,
+                     (unsigned long long)(pool_res >> 20),
+                     (unsigned long long)(pool_nonres >> 20),
+                     (long long)(non_metal >> 20));
+            }
             {
                 char big[512]; int off = 0;
                 static const char *kind_name[] = {"cache", "packaged", "spare", "ghost", "rt", "depth", "other"};

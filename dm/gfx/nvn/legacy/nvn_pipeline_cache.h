@@ -3,9 +3,15 @@
 #include <stdint.h>
 typedef struct {
     uint64_t hits, misses, bypassed, added, saved;
+    // Pipelines proven poison at serialize time and quarantined
+    // individually (test5: 78 serialize failures poisoned every shard).
+    // Quarantined pipelines still compile/draw, just unarchived; they
+    // do not latch write_failed and do not invalidate the checkpoint.
+    uint64_t quarantined;
     int loaded, write_failed, disabled;
 } nvn_cache_status;
 void nvn_cache_snapshot(nvn_cache_status *out);
+const char *nvn_cache_abi(void);   // CACHE_ABI, folded into bake identity
 void nvn_cache_flush(void); // Worker-thread only; atomic replacement preserves the last good file.
 void nvn_cache_flush_async(void);
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE)
