@@ -55,7 +55,10 @@ jobs:
           # Newest Xcode, not oldest: head -1 picked Xcode_26.0.1 whose iOS
           # platform is not installed on the macos-latest image (xcodebuild
           # destination error, run 52198679433). sort -V puts newest last.
-          XC=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -1)
+          # Exclude Release_Candidate/beta: sort -V picked
+          # Xcode_27.3_Release_Candidate.app (run 52216991084) which
+          # lacks the Metal Toolchain (4408 metal failed, 0 metallibs).
+          XC=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | grep -viE 'release_candidate|beta' | sort -V | tail -1)
           echo "selected Xcode: $XC"
           test -n "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
@@ -64,6 +67,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           ls "$XC/Contents/Developer/Platforms" || true
           xcodebuild -showsdks | grep -i ios || true
+          xcrun -sdk iphoneos metal --version || { echo 'Metal Toolchain missing: downloading component'; xcodebuild -downloadComponent MetalToolchain; xcrun -sdk iphoneos metal --version; }
           python3 --version
           command -v xcodegen >/dev/null || brew install xcodegen
           command -v zstd >/dev/null || brew install zstd

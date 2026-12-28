@@ -18,7 +18,7 @@ sysctl -n machdep.cpu.brand_string || true
 sysctl -n hw.ncpu hw.memsize || true
 df -h / | tail -1 || true
 ls /Applications | grep -i xcode || true
-XC=$(ls -d /Applications/Xcode_27.2.app /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | head -1)
+XC=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | grep -viE 'release_candidate|beta' | sort -V | tail -1)
 echo "selected Xcode: $XC"
 test -n "$XC"
 export DEVELOPER_DIR="$XC/Contents/Developer"
