@@ -31,15 +31,16 @@ static int dm_peak_ramlog_on(void) {
 // rt_or_swapchain=495MB swallowed asset textures). Pointer-identity set,
 // no retain: a dead pointer can only over-tag a recycled address, which
 // the [peak-ram] largest-items list makes visible. Observe only.
-static CFMutableSetRef g_pk_rt_set;
+static void *g_pk_rt_set_raw;   // void*: ARC forbids modifying an externally-retained CF global
 static pthread_mutex_t g_pk_rt_mu = PTHREAD_MUTEX_INITIALIZER;
 static void dm_peak_rt_note(id<MTLTexture> mt) {
     if (!mt || !dm_peak_ramlog_on()) return;
     while (mt.parentTexture) mt = mt.parentTexture;
     pthread_mutex_lock(&g_pk_rt_mu);
-    if (!g_pk_rt_set) g_pk_rt_set = CFSetCreateMutable(NULL, 0, NULL);
-    if (CFSetGetCount(g_pk_rt_set) > 8192) CFSetRemoveAllValues(g_pk_rt_set);
-    CFSetAddValue(g_pk_rt_set, (__bridge const void *)mt);
+    if (!g_pk_rt_set_raw) g_pk_rt_set_raw = (void *)CFSetCreateMutable(NULL, 0, NULL);
+    CFMutableSetRef rt_set = (CFMutableSetRef)g_pk_rt_set_raw;
+    if (CFSetGetCount(rt_set) > 8192) CFSetRemoveAllValues(rt_set);
+    CFSetAddValue(rt_set, (__bridge const void *)mt);
     pthread_mutex_unlock(&g_pk_rt_mu);
 }
 static int dm_peak_log_on(void) {

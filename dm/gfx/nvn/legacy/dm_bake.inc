@@ -719,7 +719,7 @@ static void dm_peak_watch_stat(unsigned long long frame) {
         // Largest 8 root textures (w x h format MB kind) for [peak-ram].
         struct { uint64_t bytes; unsigned w, h, fmt, kind; } largest[8] = {{0}};
         pthread_mutex_lock(&g_pk_rt_mu);
-        CFMutableSetRef rt_set = g_pk_rt_set ? CFSetCreateMutableCopy(NULL, 0, g_pk_rt_set) : NULL;
+        CFMutableSetRef rt_set = g_pk_rt_set_raw ? CFSetCreateMutableCopy(NULL, 0, (CFMutableSetRef)g_pk_rt_set_raw) : NULL;
         pthread_mutex_unlock(&g_pk_rt_mu);
         CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, NULL);
         for (id<MTLResource> r in roots) {
