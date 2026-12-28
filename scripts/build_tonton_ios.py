@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 13
+OVERLAY_VERSION = 14
 
 
 def say(message):
@@ -68,7 +68,16 @@ def classic_engine(cache):
                 'legacy) export DM_IOS_DEPLOYMENT_TARGET=${DM_IOS_DEPLOYMENT_TARGET:-16.1} ;;')
             # Record the exact profile and passed inputs, including synthesized
             # profiles; never guess the most recent patched directory.
-            hook = '\nif [ -n "${TONTON_SHARED_HOOK:-}" ]; then\n' + (
+            # peak blasphemy texture manifest (private inputs
+            # texture/texture_manifest.tsv staged into the profile by CI):
+            # pack it beside shader_map.tsv as dm/texture_manifest.tsv,
+            # where dm_texcache.inc reads it. MAPS/$P/$GD are in scope at
+            # the proven pack marker below.
+            hook = ('\nif [ -f "$GD/texture_manifest.tsv" ]; then\n'
+                    '  MAPS+=("$P/dm/texture_manifest.tsv=$GD/texture_manifest.tsv")\n'
+                    '  t "texture manifest packed: $(wc -l < "$GD/texture_manifest.tsv") lines"\n'
+                    'else t "[RED] no texture manifest in profile: texture build gate will fail"; fi\n')
+            hook += '\nif [ -n "${TONTON_SHARED_HOOK:-}" ]; then\n' + (
                 '  "${TONTON_SHARED_PYTHON}" "$TONTON_SHARED_HOOK" build-framework'
                 ' "$IOS_SOURCE/../.." "$PATCHED" "$W" "$GAME" "$DM_IOS_DEPLOYMENT_TARGET"'
                 ' "$DM_DISPLAY_NAME" "$DM_APP_VERSION" "$PKG" "$ROMFS" $MODS || die "shared framework"\nfi\n')
@@ -181,7 +190,7 @@ def classic_engine(cache):
                     '            return;\n'
                     '        }\n'
                     '        char title[128];\n'
-                    '        snprintf(title, sizeof title, "Building shaders (failed %u, skipped %u)", failed, skipped);\n'
+                    '        snprintf(title, sizeof title, "Building game (failed %u, skipped %u)", failed, skipped);\n'
                     '        front_progress(title, (long)done, (long)(total ? total : 1));\n'
                     '    }];\n'
                     '    (void)timer;\n'
@@ -209,6 +218,7 @@ def classic_engine(cache):
                 if dst not in additions: additions.append(dst)
             for src_rel, dst_rel in (
                     ('dm/ios/Sources/dm_peak_touch.inc', 'dm/ios/Sources/dm_peak_touch.inc'),
+                    ('dm/gfx/nvn/legacy/dm_texcache.inc', 'dm/gfx/nvn/dm_texcache.inc'),
                     ('dm/gfx/nvn/legacy/dm_peak_log.inc', 'dm/gfx/nvn/dm_peak_log.inc')):
                 shutil.copyfile(REPO / src_rel, engine / dst_rel)
                 additions.append(engine / dst_rel)
@@ -254,6 +264,7 @@ def classic_engine(cache):
             replace(legacy_renderer,
                     'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); }',
                     'static void dm_peak_log_frame(uint64_t); static void dm_peak_log_stat(unsigned long long, unsigned long long);\n'
+                    'static void dm_peak_watch_stat(unsigned long long);   // watcher, defined in dm_bake.inc\n'
                     'static void dm_peak_black_note(const char *, const char *); static void dm_peak_cond_note(int, int);\n'
                     'static uint64_t pk_cond_skip, pk_cond_draw;\n'
                     'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); dm_peak_log_frame(f); }')
@@ -274,6 +285,72 @@ def classic_engine(cache):
                     '                    g_rc_skip = would_skip && !rc_always_draw();\n'
                     '                    dm_peak_cond_note(would_skip, known);\n'
                     '                    PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass,')
+            # ---- peak blasphemy whole-game bit-by-bit build + RAM cap
+            # + watcher (Hamza order 2026-12-28, audit §7-§11):
+            # dm_texcache.inc decompresses UnityFS bundles on device in
+            # capped batches into a lossless disk cache (only 17 of 4,211
+            # manifest rows have a contiguous romfs offset; the rest are
+            # LZ4HC bundle payload), page-warms every bundle, and caps
+            # resident cache-proven textures with an LRU. DM_BAKE=0 or
+            # DM_TEXCACHE=0 restores today's game exactly. Small wins:
+            # spare cap, staging slot cap + pressure release, drawable
+            # capped to panel-native pixels.
+            replace(legacy_renderer,
+                    'static id<MTLTexture> tex_mtl_(const tex_t *ct);',
+                    'static int dm_texcache_initial(const tex_t *, id<MTLTexture>);\n'
+                    'static int dm_texcache_reload(const tex_t *, id<MTLTexture> *);\n'
+                    'static void dm_texcache_touch(id<MTLTexture>);\n'
+                    'static void dm_texcache_forget(uint64_t);\n'
+                    'static int dm_texcache_spare_keep(id<MTLTexture>);\n'
+                    'static id<MTLTexture> tex_mtl_(const tex_t *ct);')
+            replace(legacy_renderer,
+                    'static void tex_format_stat(void) {',
+                    '#include "dm_texcache.inc"\n'
+                    'static void tex_format_stat(void) {')
+            replace(legacy_renderer,
+                    '    if (have) return have;',
+                    '    if (have) { dm_texcache_touch((id<MTLTexture>)have); return have; }\n'
+                    '    { id<MTLTexture> reloaded = nil;   // evicted cache-proven texture: reload from disk cache\n'
+                    '      if (dm_texcache_reload(t, &reloaded)) return reloaded; }')
+            replace(legacy_renderer,
+                    '    if (shared) { tex_put(t->serial, shared); return shared; }',
+                    '    if (shared) { tex_put(t->serial, shared); dm_texcache_touch((id<MTLTexture>)shared); return shared; }')
+            replace(legacy_renderer,
+                    '        res_add(mt); if (!legacy_initial_content(t, mt)) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); }   // register residency before initialization',
+                    '        res_add(mt); if (!dm_texcache_initial(t, mt)) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); }   // register residency before initialization; texcache proves cache backing by content hash, else today\'s initial-content path')
+            replace(legacy_renderer,
+                    '                pk->spare = old; pk->spare_fence = g_fence + 1;',
+                    '                if (dm_texcache_spare_keep(old)) { pk->spare = old; pk->spare_fence = g_fence + 1; }'
+                    ' else { defer_obj_release(old); pk->spare = nil; pk->spare_fence = 0; }   // spare cap (audit §6 #3)')
+            replace(legacy_renderer,
+                    '        size_t want = UP_SLOT_BLOCK; while (want < need) want <<= 1;',
+                    '        size_t want = UP_SLOT_BLOCK; while (want < need && want < (16u << 20)) want <<= 1;   // staging slot cap 16 MiB (audit §6 #4); larger uploads use retired overflow blocks')
+            replace(legacy_renderer,
+                    'void mtl_tex_release(tex_t *t) {\n    if (!t->serial) return;',
+                    'void mtl_tex_release(tex_t *t) {\n    if (!t->serial) return;\n'
+                    '    dm_texcache_forget(t->serial);   // guest finalized it: registry must not pin it')
+            replace('dm/ios/Sources/front_ios.m',
+                    '- (void)layoutSubviews {\n    [super layoutSubviews];\n'
+                    '    CAMetalLayer *l = (CAMetalLayer *)self.layer;\n'
+                    '    l.drawableSize = CGSizeMake(self.bounds.size.width * l.contentsScale, self.bounds.size.height * l.contentsScale);\n}',
+                    '- (void)layoutSubviews {\n    [super layoutSubviews];\n'
+                    '    CAMetalLayer *l = (CAMetalLayer *)self.layer;\n'
+                    '    CGSize ds = CGSizeMake(self.bounds.size.width * l.contentsScale, self.bounds.size.height * l.contentsScale);\n'
+                    '    // Drawable cap to panel-native pixels (audit §6 #5): the\n'
+                    '    // 16:9-letterboxed view at scale 2 made a 2000x1125 drawable\n'
+                    '    // on the 1792x828 iPhone 11 panel; cap the long side to the\n'
+                    '    // panel long side, aspect preserved. Main screen only (TV\n'
+                    '    // keeps its own 1080p cap); DM_PEAK_DRAWABLE_CAP=0 off.\n'
+                    '    const char *dcap = getenv("DM_PEAK_DRAWABLE_CAP");\n'
+                    '    if ((!dcap || strcmp(dcap, "0")) && self.window.screen == UIScreen.mainScreen && ds.width > 0) {\n'
+                    '        CGSize nb = UIScreen.mainScreen.nativeBounds.size;\n'
+                    '        CGFloat panel_long = MAX(nb.width, nb.height);\n'
+                    '        if (panel_long > 0 && ds.width > panel_long) {\n'
+                    '            ds.height = floor(ds.height * panel_long / ds.width);\n'
+                    '            ds.width = panel_long;\n'
+                    '        }\n'
+                    '    }\n'
+                    '    l.drawableSize = ds;\n}')
             # ---- peak blasphemy fix build (Hamza iPhone 11 test1,
             # 2026-12-28): archive persistence poisoned by a fragment-less
             # pipeline (saved=97 of added=841, write_failed permanent),

@@ -1,0 +1,1140 @@
+// dm_texcache.inc — peak blasphemy whole-game bit-by-bit texture build +
+// lossless disk cache + capped resident LRU (Hamza order 2026-12-28;
+// design: test2/RAM-CODE-AUDIT.md §7.2/§8/§9/§10).
+//
+// Included by the classic-engine overlay in nvn_mtl_legacy.inc just before
+// tex_format_stat, so it can use tex_t / alias_key / g_alias / g_by_serial /
+// g_smu / defer_obj_release / tex_desc / nvn_deswizzle. The overlay wires:
+//   - dm_texcache_build_and_warm() inside dm_bake_run (first-launch gate,
+//     after shaders + canonical pipelines; DM_BAKE=0 skips everything and
+//     is today's game exactly),
+//   - dm_texcache_initial() at ordinary-texture creation in tex_mtl_,
+//   - dm_texcache_touch()/dm_texcache_reload() on tex_mtl_ resolution,
+//   - dm_texcache_forget() in mtl_tex_release,
+//   - spare/staging trims from the [peak-pressure] purge.
+//
+// Manifest: texture_manifest.tsv beside shader_map.tsv in the app bundle
+// (private inputs texture/texture_manifest.tsv, staged like shader_pairs.tsv;
+// generated offline by scripts/peak_texture_manifest.py, never committed).
+// Columns are read by header name. Rows whose width/height/format/mips are
+// unknown are counted skipped with the reason, never guessed; rows with no
+// extractable source (inline/none) are counted skipped with the reason.
+//
+// Build: each row's exact source bytes are read from Documents/romfs.img by
+// pread (absolute offset when the manifest proves one, else UnityFS block
+// extraction: stored/LZ4/LZ4HC blocks decompressed here, LZMA counted
+// failed with reason), SHA-256 verified against the manifest, and stored
+// losslessly (libcompression LZFSE when it shrinks, else stored; the codec
+// is in each file header) under Documents/dm_texcache_v1/<sha256>.txc,
+// beside DM_SAVE, never inside the save. Batches are <=16 MiB of source or
+// <=64 textures; the checkpoint (dm_texcache_checkpoint.tsv, beside the
+// save) is fsynced per batch and an item is counted ok only after its
+// cache file is written, fsynced and renamed. Resume skips an item only
+// after verifying it (full content hash after an interrupted build;
+// header+size after a completed build, logged as such). No format
+// conversion anywhere: in particular no ASTC conversion of RGBA sprites.
+//
+// Page-warm: after the texture build, every distinct bundle in the
+// manifest is read once bit by bit so romfs pages enter the OS cache.
+// Counted and logged as warm, not build (scenes/audio/video are not
+// pre-decompressed host-side; audit §7.3/§7.5/§12).
+//
+// Resident cap: only textures PROVEN cache-backed are evictable. Proof at
+// ordinary-texture creation: the guest texture's deswizzled linear bytes
+// hash (SHA-256) to a manifest row whose cache file exists, with matching
+// width/height/mips and a supported Unity format (RGBA32/Alpha8, 2D,
+// one image). Anything else (render targets, swapchain, CPU-written /
+// packaged-dirty, linear/buffer views, BC, image/compressible flags,
+// GPU-written content with no initial guest bytes) is never registered
+// and never evicted by this module: guest-owned live textures are not
+// dropped on a guess. Eviction removes the alias+serial registrations
+// only if they still point at the registered MTLTexture, bumps g_ser_gen
+// so view caches re-resolve, and releases through defer_obj_release
+// (fence-checked, so in-flight submissions keep the texture). Reload
+// re-creates the texture from the disk cache, hash-verified, counted,
+// with stalls over 8 ms logged. Cap default 384 MiB of registered root
+// textures (DM_TEXCACHE_CAP_MB), pressure evicts to 50% (avail<150 MB)
+// / 25% (memory warning). DM_TEXCACHE=0 disables build+cap; DM_BAKE=0
+// disables everything here.
+#include <compression.h>
+__asm__(".linker_option \"-lcompression\"");   // libcompression (LZFSE), same self-link pattern as nvn_capture.c
+#include <sys/stat.h>
+#include <dirent.h>
+
+#define DM_TEXCACHE_FMT 1
+#define DM_TEXCACHE_BATCH_BYTES (16ull << 20)
+#define DM_TEXCACHE_BATCH_ROWS 64
+#define DM_TEXCACHE_MAX_SOURCE (64ull << 20)
+
+typedef struct {
+    uint64_t manifest_present, manifest_rows, manifest_bundles;
+    uint64_t build_total, build_done, built, duplicate, skipped_unknown,
+             skipped_nosource, failed, resume_verified, resume_header_only;
+    uint64_t source_bytes, cache_bytes_written, batches, fsyncs;
+    uint64_t warm_total, warm_done, warm_failed, warm_bytes;
+    uint64_t peak_footprint;
+    uint64_t hits, misses, fallbacks, hash_mismatch, cache_missing;
+    uint64_t evictions, evict_bytes, reloads, reload_max_ms, reload_stall8;
+    uint64_t registered_n, resident_n, resident_bytes, cap_bytes;
+    uint64_t spare_trimmed, spare_trim_bytes, staging_trimmed, staging_trim_bytes;
+} dm_texcache_stats;
+static dm_texcache_stats g_tc_stats;
+static pthread_mutex_t g_tc_mu = PTHREAD_MUTEX_INITIALIZER;   // registry + stats
+
+static int dm_texcache_enabled(void) {
+    const char *b = getenv("DM_BAKE"), *e = getenv("DM_TEXCACHE");
+    if (b && !strcmp(b, "0")) return 0;
+    return !(e && !strcmp(e, "0"));
+}
+static uint64_t dm_texcache_cap(void) {
+    const char *e = getenv("DM_TEXCACHE_CAP_MB");
+    long mb = e ? atol(e) : 384;
+    if (mb < 0) mb = 0;
+    return (uint64_t)mb << 20;
+}
+static uint64_t dm_tc_footprint(void) {
+    task_vm_info_data_t info; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) != KERN_SUCCESS) return 0;
+    return info.phys_footprint;
+}
+static void dm_tc_ram(const char *tag) {
+    uint64_t fp = dm_tc_footprint();
+    if (fp > g_tc_stats.peak_footprint) g_tc_stats.peak_footprint = fp;
+    unsigned long long avail = 0;
+#if TARGET_OS_IPHONE
+    avail = (unsigned long long)(os_proc_available_memory() >> 20);
+#endif
+    MLOG("[texcache] ram %s t=%.3fs phys_footprint=%lluMB avail=%lluMB gpu_alloc=%lluMB peak_bake_footprint=%lluMB",
+         tag, (bp_now() - g_bp_t0) / 1e9, (unsigned long long)(fp >> 20), avail,
+         (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
+         (unsigned long long)(g_tc_stats.peak_footprint >> 20));
+}
+static NSString *dm_tc_manifest_path(void) {
+    if (!g_shmap_path) return nil;
+    return [g_shmap_path.stringByDeletingLastPathComponent
+            stringByAppendingPathComponent:@"texture_manifest.tsv"];
+}
+static NSString *dm_tc_docs_dir(void) {   // beside DM_SAVE, never inside it
+    const char *save = getenv("DM_SAVE");
+    if (!save || !*save) return nil;
+    return [@(save) stringByDeletingLastPathComponent];
+}
+static NSString *dm_tc_cache_dir(void) {
+    NSString *docs = dm_tc_docs_dir();
+    return docs ? [docs stringByAppendingPathComponent:@"dm_texcache_v1"] : nil;
+}
+static void dm_tc_sha256_hex(const void *data, size_t len, char out[65]) {
+    unsigned char h[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data, (CC_LONG)len, h);
+    for (unsigned i = 0; i < sizeof h; i++) snprintf(out + i * 2, 3, "%02x", h[i]);
+    out[64] = 0;
+}
+static NSString *dm_texcache_manifest_digest(void) {
+    static NSString *digest;
+    if (digest) return digest;
+    NSData *d = [NSData dataWithContentsOfFile:dm_tc_manifest_path()];
+    if (!d) { digest = @"missing"; return digest; }
+    char hex[65]; dm_tc_sha256_hex(d.bytes, d.length, hex);
+    digest = [@(hex) copy];
+    return digest;
+}
+static int dm_texcache_cache_version(void) { return DM_TEXCACHE_FMT; }
+
+// ---- manifest rows ----
+typedef struct {
+    int64_t bundle_off, bundle_size, payload_off, abs_off, source_size;
+    int in_bundle, w, h, format, mips, image_count, dimension;
+    int unknown_whf;          // width/height/format/mips not all proven
+    char kind[16];            // stream / inline / none / unknown
+    char sha[65];
+} dm_tc_row;
+static dm_tc_row *g_tc_rows;
+static uint32_t g_tc_nrows;
+static struct { int64_t off, size; } *g_tc_bundles;
+static uint32_t g_tc_nbundles;
+static int g_tc_manifest_state;   // 0 unparsed, 1 parsed, -1 missing/unreadable
+static NSMutableDictionary<NSString *, NSNumber *> *g_tc_by_sha;
+static NSMutableSet<NSNumber *> *g_tc_sizes;
+
+static int64_t dm_tc_ll(NSString *s, int *known) {
+    if (!s.length) { *known = 0; return -1; }
+    char *end = NULL;
+    long long v = strtoll(s.UTF8String, &end, 10);
+    if (!end || *end) { *known = 0; return -1; }
+    *known = 1;
+    return (int64_t)v;
+}
+static int dm_tc_parse_manifest(void) {   // caller holds g_tc_mu
+    if (g_tc_manifest_state) return g_tc_manifest_state > 0;
+    g_tc_manifest_state = -1;
+    NSString *path = dm_tc_manifest_path();
+    NSString *txt = path ? [NSString stringWithContentsOfFile:path
+                                                     encoding:NSUTF8StringEncoding error:nil] : nil;
+    if (!txt) {
+        MLOG("[RED] [texcache] texture manifest missing at %s: texture build cannot run, gate fails",
+             path.UTF8String ?: "(no shader map path)");
+        return 0;
+    }
+    NSArray<NSString *> *lines = [txt componentsSeparatedByString:@"\n"];
+    if (!lines.count) return 0;
+    NSArray<NSString *> *head = [lines[0] componentsSeparatedByString:@"\t"];
+    NSMutableDictionary<NSString *, NSNumber *> *col = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < head.count; i++) col[head[i]] = @(i);
+    // Required columns (scripts/peak_texture_manifest.py COLUMNS).
+    for (NSString *need in @[@"bundle_romfs_offset", @"bundle_size", @"in_bundle",
+                             @"width", @"height", @"format", @"mip_count",
+                             @"source_kind", @"source_size", @"bundle_payload_offset",
+                             @"romfs_absolute_offset", @"content_sha256", @"fields_unknown"])
+        if (!col[need]) { MLOG("[RED] [texcache] manifest lacks column %s: texture build cannot run", need.UTF8String); return 0; }
+    g_tc_by_sha = [NSMutableDictionary dictionary];
+    g_tc_sizes = [NSMutableSet set];
+    uint32_t cap = 0, bcap = 0;
+    for (NSUInteger li = 1; li < lines.count; li++) {
+        NSString *line = lines[li];
+        if (!line.length) continue;
+        NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
+        if (f.count < head.count) continue;
+        #define TC_FIELD(name) f[col[name].unsignedIntegerValue]
+        int k1, k2, k3, k4, kk;
+        dm_tc_row r; memset(&r, 0, sizeof r);
+        r.bundle_off = dm_tc_ll(TC_FIELD(@"bundle_romfs_offset"), &kk);
+        r.bundle_size = dm_tc_ll(TC_FIELD(@"bundle_size"), &kk);
+        r.in_bundle = (int)dm_tc_ll(TC_FIELD(@"in_bundle"), &kk);
+        r.w = (int)dm_tc_ll(TC_FIELD(@"width"), &k1);
+        r.h = (int)dm_tc_ll(TC_FIELD(@"height"), &k2);
+        r.format = (int)dm_tc_ll(TC_FIELD(@"format"), &k3);
+        r.mips = (int)dm_tc_ll(TC_FIELD(@"mip_count"), &k4);
+        r.image_count = col[@"image_count"] ? (int)dm_tc_ll(TC_FIELD(@"image_count"), &kk) : -1;
+        r.dimension = col[@"dimension"] ? (int)dm_tc_ll(TC_FIELD(@"dimension"), &kk) : -1;
+        r.source_size = dm_tc_ll(TC_FIELD(@"source_size"), &kk);
+        r.payload_off = dm_tc_ll(TC_FIELD(@"bundle_payload_offset"), &kk);
+        r.abs_off = dm_tc_ll(TC_FIELD(@"romfs_absolute_offset"), &kk);
+        NSString *unknown = TC_FIELD(@"fields_unknown");
+        r.unknown_whf = !(k1 && k2 && k3 && k4) || r.w <= 0 || r.h <= 0 || r.format < 0 || r.mips <= 0 ||
+                        [unknown containsString:@"width"] || [unknown containsString:@"height"] ||
+                        [unknown containsString:@"format"] || [unknown containsString:@"mip_count"] ||
+                        [unknown containsString:@"type_tree"] || [unknown containsString:@"decode_failed"];
+        snprintf(r.kind, sizeof r.kind, "%s", TC_FIELD(@"source_kind").UTF8String ?: "unknown");
+        snprintf(r.sha, sizeof r.sha, "%s", TC_FIELD(@"content_sha256").UTF8String ?: "");
+        #undef TC_FIELD
+        if (g_tc_nrows == cap) {
+            cap = cap ? cap * 2 : 1024;
+            g_tc_rows = realloc(g_tc_rows, cap * sizeof *g_tc_rows);
+            if (!g_tc_rows) { g_tc_nrows = 0; return 0; }
+        }
+        uint32_t idx = g_tc_nrows;
+        g_tc_rows[g_tc_nrows++] = r;
+        if (strlen(r.sha) == 64 && !g_tc_by_sha[@(r.sha)]) g_tc_by_sha[@(r.sha)] = @(idx);
+        if (r.source_size > 0) [g_tc_sizes addObject:@(r.source_size)];
+        if (r.bundle_off >= 0 && r.bundle_size > 0) {
+            int seen = 0;
+            for (uint32_t i = 0; i < g_tc_nbundles; i++)
+                if (g_tc_bundles[i].off == r.bundle_off && g_tc_bundles[i].size == r.bundle_size) { seen = 1; break; }
+            if (!seen) {
+                if (g_tc_nbundles == bcap) {
+                    bcap = bcap ? bcap * 2 : 256;
+                    g_tc_bundles = realloc(g_tc_bundles, bcap * sizeof *g_tc_bundles);
+                    if (!g_tc_bundles) { g_tc_nbundles = 0; return 0; }
+                }
+                g_tc_bundles[g_tc_nbundles++] = (typeof(*g_tc_bundles)){r.bundle_off, r.bundle_size};
+            }
+        }
+    }
+    g_tc_stats.manifest_present = 1;
+    g_tc_stats.manifest_rows = g_tc_nrows;
+    g_tc_stats.manifest_bundles = g_tc_nbundles;
+    g_tc_manifest_state = 1;
+    MLOG("[texcache] manifest rows=%u bundles=%u digest=%s path=%s",
+         g_tc_nrows, g_tc_nbundles, dm_texcache_manifest_digest().UTF8String, path.UTF8String);
+    return 1;
+}
+static void dm_texcache_counts(uint32_t *rows, uint32_t *bundles) {
+    pthread_mutex_lock(&g_tc_mu);
+    if (dm_texcache_enabled()) dm_tc_parse_manifest();
+    *rows = g_tc_nrows; *bundles = g_tc_nbundles;
+    pthread_mutex_unlock(&g_tc_mu);
+}
+
+// ---- LZ4 block decoder (UnityFS blocks; bounds-checked) ----
+static int dm_tc_lz4_block(const uint8_t *src, size_t sn, uint8_t *dst, size_t dn) {
+    size_t sp = 0, dp = 0;
+    while (sp < sn) {
+        unsigned token = src[sp++];
+        size_t lit = token >> 4;
+        if (lit == 15) {
+            unsigned b;
+            do { if (sp >= sn) return -1; b = src[sp++]; lit += b; } while (b == 255);
+        }
+        if (lit > sn - sp || lit > dn - dp) return -1;
+        memcpy(dst + dp, src + sp, lit); sp += lit; dp += lit;
+        if (sp >= sn) break;
+        if (sn - sp < 2) return -1;
+        size_t off = src[sp] | ((size_t)src[sp + 1] << 8); sp += 2;
+        if (!off || off > dp) return -1;
+        size_t mlen = token & 15;
+        if (mlen == 15) {
+            unsigned b;
+            do { if (sp >= sn) return -1; b = src[sp++]; mlen += b; } while (b == 255);
+        }
+        mlen += 4;
+        if (mlen > dn - dp) return -1;
+        for (size_t i = 0; i < mlen; i++) { dst[dp] = dst[dp - off]; dp++; }
+    }
+    return dp == dn ? 0 : -1;
+}
+static int dm_tc_pread_full(int fd, void *buf, size_t n, int64_t off) {
+    uint8_t *p = buf;
+    while (n) {
+        ssize_t r = pread(fd, p, n, (off_t)off);
+        if (r <= 0) return -1;
+        p += r; n -= (size_t)r; off += r;
+    }
+    return 0;
+}
+static uint32_t dm_tc_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+// UnityFS block table for one bundle (cached: rows are bundle-grouped).
+typedef struct { uint64_t doff; uint32_t usize, csize; int64_t coff; int kind; } dm_tc_block;
+static dm_tc_block *g_tc_blocks;
+static uint32_t g_tc_nblocks;
+static int64_t g_tc_blocks_bundle = -1;
+static uint8_t *g_tc_dec_block;          // last decompressed bundle block
+static uint32_t g_tc_dec_block_idx = UINT32_MAX;
+static int64_t g_tc_dec_bundle = -1;
+static const char *dm_tc_bundle_blocks(int fd, const dm_tc_row *r) {
+    if (g_tc_blocks_bundle == r->bundle_off && g_tc_blocks) return NULL;
+    free(g_tc_blocks); g_tc_blocks = NULL; g_tc_nblocks = 0; g_tc_blocks_bundle = -1;
+    free(g_tc_dec_block); g_tc_dec_block = NULL;
+    g_tc_dec_block_idx = UINT32_MAX; g_tc_dec_bundle = -1;
+    uint8_t head[4096];
+    size_t hn = (size_t)MIN(r->bundle_size, (int64_t)sizeof head);
+    if (hn < 64 || dm_tc_pread_full(fd, head, hn, r->bundle_off)) return "bundle-read";
+    size_t prefix = SIZE_MAX;
+    for (size_t i = 0; i + 8 <= hn && i < 256; i++)
+        if (!memcmp(head + i, "UnityFS\0", 8)) { prefix = i; break; }
+    if (prefix == SIZE_MAX) return "not-unityfs";
+    size_t p = prefix + 8;
+    if (p + 4 > hn) return "bundle-header";
+    uint32_t fmt = dm_tc_be32(head + p); p += 4;
+    for (int s = 0; s < 2; s++) {   // version strings
+        while (p < hn && head[p]) p++;
+        if (p >= hn) return "bundle-header";
+        p++;
+    }
+    if (p + 20 > hn) return "bundle-header";
+    int64_t total = ((int64_t)dm_tc_be32(head + p) << 32) | dm_tc_be32(head + p + 4);
+    uint32_t csz = dm_tc_be32(head + p + 8), usz = dm_tc_be32(head + p + 12);
+    uint32_t flags = dm_tc_be32(head + p + 16);
+    p += 20;
+    if (fmt >= 7) p = prefix + ((p - prefix + 15) & ~(size_t)15);
+    if (total <= 0 || total > r->bundle_size || !csz || !usz || usz > (64u << 20)) return "bundle-header";
+    int info_kind = (int)(flags & 0x3f);
+    if (info_kind == 1) return "lzma-blocks-info-unsupported";
+    if (info_kind > 3) return "unknown-blocks-info-compression";
+    uint8_t *info_raw = malloc(csz), *info = malloc(usz);
+    if (!info_raw || !info) { free(info_raw); free(info); return "oom"; }
+    int64_t info_off = r->bundle_off + (int64_t)prefix +
+        ((flags & 0x80) ? total - (int64_t)csz : (int64_t)(p - prefix));
+    const char *err = NULL;
+    if (dm_tc_pread_full(fd, info_raw, csz, info_off)) err = "blocks-info-read";
+    else if (info_kind == 0) { if (csz != usz) err = "blocks-info-size"; else memcpy(info, info_raw, usz); }
+    else if (dm_tc_lz4_block(info_raw, csz, info, usz)) err = "blocks-info-lz4";
+    free(info_raw);
+    if (err) { free(info); return err; }
+    if (usz < 24) { free(info); return "blocks-info-short"; }
+    size_t q = 16;
+    uint32_t nb = dm_tc_be32(info + q); q += 4;
+    if (nb > 100000 || q + (size_t)nb * 10 > usz) { free(info); return "blocks-info-count"; }
+    g_tc_blocks = malloc(MAX(nb, 1) * sizeof *g_tc_blocks);
+    if (!g_tc_blocks) { free(info); return "oom"; }
+    int64_t data_off = r->bundle_off + (int64_t)p + ((flags & 0x80) ? 0 : (int64_t)csz);
+    if (flags & 0x200)   // BlockInfoNeedPaddingAtStart: align within the bundle
+        data_off = r->bundle_off + (int64_t)prefix +
+                   (int64_t)(((size_t)(data_off - r->bundle_off - (int64_t)prefix) + 15) & ~(size_t)15);
+    uint64_t doff = 0;
+    for (uint32_t i = 0; i < nb; i++) {
+        uint32_t u = dm_tc_be32(info + q), c = dm_tc_be32(info + q + 4);
+        int kind = ((info[q + 8] << 8) | info[q + 9]) & 0x3f;
+        q += 10;
+        g_tc_blocks[i] = (dm_tc_block){doff, u, c, data_off, kind};
+        doff += u; data_off += c;
+    }
+    free(info);
+    g_tc_nblocks = nb;
+    g_tc_blocks_bundle = r->bundle_off;
+    return NULL;
+}
+// Extract a row's exact source bytes from romfs.img. Returns malloc'ed
+// buffer or NULL with *reason set. Caller frees.
+static uint8_t *dm_tc_extract(int fd, const dm_tc_row *r, const char **reason) {
+    size_t n = (size_t)r->source_size;
+    uint8_t *out = malloc(MAX(n, 1));
+    if (!out) { *reason = "oom"; return NULL; }
+    if (r->abs_off >= 0) {
+        if (dm_tc_pread_full(fd, out, n, r->abs_off)) { free(out); *reason = "romfs-pread"; return NULL; }
+        return out;
+    }
+    if (!r->in_bundle || r->payload_off < 0) { free(out); *reason = "no-extractable-offset"; return NULL; }
+    const char *err = dm_tc_bundle_blocks(fd, r);
+    if (err) { free(out); *reason = err; return NULL; }
+    uint64_t want_lo = (uint64_t)r->payload_off, want_hi = want_lo + n;
+    for (uint32_t i = 0; i < g_tc_nblocks; i++) {
+        dm_tc_block *b = &g_tc_blocks[i];
+        uint64_t blo = b->doff, bhi = blo + b->usize;
+        if (bhi <= want_lo || blo >= want_hi) continue;
+        if (b->kind == 1) { free(out); *reason = "lzma-block-unsupported"; return NULL; }
+        if (b->kind > 3) { free(out); *reason = "unknown-block-compression"; return NULL; }
+        // Reuse the last decompressed block: textures in one bundle
+        // share 128 KiB blocks, and re-decoding per texture would
+        // multiply first-launch CPU for no RAM saving.
+        if (g_tc_dec_bundle != r->bundle_off || g_tc_dec_block_idx != i || !g_tc_dec_block) {
+            uint8_t *raw = malloc(MAX(b->csize, 1)), *dec = malloc(MAX(b->usize, 1));
+            if (!raw || !dec || dm_tc_pread_full(fd, raw, b->csize, b->coff)) {
+                free(raw); free(dec); free(out); *reason = "block-read"; return NULL;
+            }
+            int bad = b->kind == 0 ? (b->csize != b->usize)
+                                   : dm_tc_lz4_block(raw, b->csize, dec, b->usize);
+            if (b->kind == 0 && !bad) memcpy(dec, raw, b->usize);
+            free(raw);
+            if (bad) { free(dec); free(out); *reason = "block-decode"; return NULL; }
+            free(g_tc_dec_block);
+            g_tc_dec_block = dec;
+            g_tc_dec_block_idx = i;
+            g_tc_dec_bundle = r->bundle_off;
+        }
+        uint64_t lo = MAX(blo, want_lo), hi = MIN(bhi, want_hi);
+        memcpy(out + (lo - want_lo), g_tc_dec_block + (lo - blo), (size_t)(hi - lo));
+    }
+    return out;
+}
+
+// ---- cache files ----
+typedef struct {
+    char magic[8]; uint32_t version, codec, w, h, format, mips;
+    uint64_t raw, stored; char sha[65]; uint8_t pad[7];
+} dm_tc_header;
+static NSString *dm_tc_cache_path(NSString *dir, const char *sha) {
+    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.txc", sha]];
+}
+static int dm_tc_cache_write(NSString *dir, const dm_tc_row *r, const uint8_t *raw,
+                             uint64_t *written) {
+    size_t n = (size_t)r->source_size;
+    const uint8_t *payload = raw;
+    size_t payload_n = n;
+    uint32_t codec = 0;
+    uint8_t *enc = NULL;
+    if (n >= 4096) {
+        size_t cap = n + 4096;
+        enc = malloc(cap);
+        if (enc) {
+            size_t zn = compression_encode_buffer(enc, cap, raw, n, NULL, COMPRESSION_LZFSE);
+            if (zn && zn < n - n / 50) { payload = enc; payload_n = zn; codec = 1; }
+        }
+    }
+    dm_tc_header hdr; memset(&hdr, 0, sizeof hdr);
+    memcpy(hdr.magic, "DMTXC001", 8);
+    hdr.version = DM_TEXCACHE_FMT; hdr.codec = codec;
+    hdr.w = (uint32_t)r->w; hdr.h = (uint32_t)r->h;
+    hdr.format = (uint32_t)r->format; hdr.mips = (uint32_t)r->mips;
+    hdr.raw = n; hdr.stored = payload_n;
+    snprintf(hdr.sha, sizeof hdr.sha, "%s", r->sha);
+    NSString *dst = dm_tc_cache_path(dir, r->sha);
+    NSString *tmp = [dst stringByAppendingString:@".tmp"];
+    int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int ok = fd >= 0;
+    if (ok && write(fd, &hdr, sizeof hdr) != (ssize_t)sizeof hdr) ok = 0;
+    size_t off = 0;
+    while (ok && off < payload_n) {
+        ssize_t w = write(fd, payload + off, payload_n - off);
+        if (w <= 0) ok = 0; else off += (size_t)w;
+    }
+    if (ok && fsync(fd)) ok = 0;
+    if (fd >= 0) close(fd);
+    if (ok && rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation)) ok = 0;
+    if (!ok) unlink(tmp.fileSystemRepresentation);
+    free(enc);
+    if (ok) *written = sizeof hdr + payload_n;
+    return ok;
+}
+// Read + decode + hash-verify a cache file. Returns malloc'ed raw bytes.
+static uint8_t *dm_tc_cache_read(NSString *dir, const char *sha, uint64_t expect_raw,
+                                 int full_verify, const char **reason) {
+    NSString *path = dm_tc_cache_path(dir, sha);
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) { *reason = "cache-missing"; return NULL; }
+    struct stat st;
+    dm_tc_header hdr;
+    if (fstat(fd, &st) || pread(fd, &hdr, sizeof hdr, 0) != (ssize_t)sizeof hdr ||
+        memcmp(hdr.magic, "DMTXC001", 8) || hdr.version != DM_TEXCACHE_FMT ||
+        strcmp(hdr.sha, sha) || (expect_raw && hdr.raw != expect_raw) ||
+        hdr.raw > DM_TEXCACHE_MAX_SOURCE ||
+        st.st_size != (off_t)(sizeof hdr + hdr.stored)) {
+        close(fd); *reason = "cache-header"; return NULL;
+    }
+    if (!full_verify) {   // completed-build resume: header+size only (logged)
+        close(fd);
+        uint8_t *one = malloc(1);
+        if (one) one[0] = 0;
+        return one;
+    }
+    uint8_t *stored = malloc(MAX((size_t)hdr.stored, 1));
+    uint8_t *raw = malloc(MAX((size_t)hdr.raw, 1));
+    if (!stored || !raw || dm_tc_pread_full(fd, stored, (size_t)hdr.stored, sizeof hdr)) {
+        free(stored); free(raw); close(fd); *reason = "cache-read"; return NULL;
+    }
+    close(fd);
+    int bad;
+    if (hdr.codec == 0) { bad = hdr.stored != hdr.raw; if (!bad) memcpy(raw, stored, (size_t)hdr.raw); }
+    else if (hdr.codec == 1)
+        bad = compression_decode_buffer(raw, (size_t)hdr.raw, stored, (size_t)hdr.stored,
+                                        NULL, COMPRESSION_LZFSE) != hdr.raw;
+    else bad = 1;
+    free(stored);
+    if (bad) { free(raw); *reason = "cache-decode"; return NULL; }
+    char hex[65]; dm_tc_sha256_hex(raw, (size_t)hdr.raw, hex);
+    if (strcmp(hex, sha)) { free(raw); *reason = "cache-hash-mismatch"; return NULL; }
+    return raw;
+}
+
+// ---- first-launch build + page-warm (called from dm_bake_run) ----
+static void dm_tc_prepare_tick(int result) {   // 0 ok, 1 failed, 2 skipped
+    atomic_fetch_add(&g_prepare_done, 1);
+    if (result == 1) atomic_fetch_add(&g_prepare_failed, 1);
+    else if (result == 2) atomic_fetch_add(&g_prepare_skipped, 1);
+}
+static void dm_texcache_build_and_warm(void) {
+    if (!dm_texcache_enabled()) {
+        MLOG("[texcache] disabled (DM_BAKE=0 or DM_TEXCACHE=0): no texture build, no cap, today's game");
+        return;
+    }
+    uint64_t t0 = bp_now();
+    dm_tc_ram("texcache-before");
+    pthread_mutex_lock(&g_tc_mu);
+    int have_manifest = dm_tc_parse_manifest();
+    pthread_mutex_unlock(&g_tc_mu);
+    NSString *docs = dm_tc_docs_dir(), *dir = dm_tc_cache_dir();
+    const char *romfs = getenv("DM_ROMFS");
+    if (!have_manifest || !docs || !dir || !romfs) {
+        MLOG("[RED] [texcache] build cannot run manifest=%d docs=%d romfs=%s: counted failed, game continues uncached",
+             have_manifest, docs != nil, romfs ?: "(unset)");
+        g_tc_stats.failed += g_tc_nrows;
+        for (uint32_t i = 0; i < g_tc_nrows + g_tc_nbundles; i++) dm_tc_prepare_tick(1);
+        return;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *dir_url = [NSURL fileURLWithPath:dir];
+    [dir_url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    int romfs_fd = open(romfs, O_RDONLY);
+    struct stat romfs_st;
+    int romfs_is_file = romfs_fd >= 0 && !fstat(romfs_fd, &romfs_st) && S_ISREG(romfs_st.st_mode);
+    if (!romfs_is_file)
+        MLOG("[RED] [texcache] DM_ROMFS is not a readable image file (%s): extraction will fail per row", romfs);
+    // Checkpoint identity: manifest + cache format + romfs size. Saves untouched.
+    NSString *identity_raw = [NSString stringWithFormat:@"texcache-v%d\t%@\t%lld",
+        DM_TEXCACHE_FMT, dm_texcache_manifest_digest(),
+        romfs_is_file ? (long long)romfs_st.st_size : -1];
+    char id_hex[65]; dm_tc_sha256_hex(identity_raw.UTF8String, strlen(identity_raw.UTF8String), id_hex);
+    NSString *ckpt_path = [docs stringByAppendingPathComponent:@"dm_texcache_checkpoint.tsv"];
+    NSMutableSet<NSString *> *done_ok = [NSMutableSet set];
+    int ckpt_complete = 0;
+    NSString *old = [NSString stringWithContentsOfFile:ckpt_path
+                                              encoding:NSUTF8StringEncoding error:nil];
+    NSArray<NSString *> *old_lines = [old componentsSeparatedByString:@"\n"];
+    if (old_lines.count && [old_lines[0] isEqualToString:
+            [NSString stringWithFormat:@"# identity\t%s", id_hex]]) {
+        for (NSString *line in old_lines) {
+            NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+            if (c.count >= 2 && [c[0] isEqualToString:@"ok"]) [done_ok addObject:c[1]];
+            else if (c.count >= 1 && [c[0] isEqualToString:@"# complete"]) ckpt_complete = 1;
+        }
+        MLOG("[texcache] checkpoint resume: %lu ok recorded complete=%d",
+             (unsigned long)done_ok.count, ckpt_complete);
+    } else if (old.length)
+        MLOG("[texcache] checkpoint identity changed (manifest/cache-format/romfs): rebuilding texture cache");
+    FILE *ckpt = NULL;
+    if (!ckpt_complete) {
+        ckpt = fopen(ckpt_path.fileSystemRepresentation, done_ok.count ? "a" : "w");
+        if (ckpt && !done_ok.count) {
+            fprintf(ckpt, "# identity\t%s\n", id_hex);
+            fflush(ckpt); fsync(fileno(ckpt));
+        }
+        if (!ckpt) MLOG("[RED] [texcache] checkpoint unavailable at %s: build runs but cannot resume",
+                        ckpt_path.UTF8String);
+    }
+    g_tc_stats.build_total = g_tc_nrows;
+    NSMutableSet<NSString *> *built_sha = [NSMutableSet set];
+    uint32_t i = 0;
+    unsigned fail_logged = 0;
+    while (i < g_tc_nrows) {
+        uint64_t batch_t0 = bp_now(), batch_src = 0;
+        uint32_t batch_rows = 0, batch_done0 = (uint32_t)g_tc_stats.build_done;
+        while (i < g_tc_nrows && batch_rows < DM_TEXCACHE_BATCH_ROWS) {
+            dm_tc_row *r = &g_tc_rows[i];
+            uint64_t src = r->source_size > 0 ? (uint64_t)r->source_size : 0;
+            if (batch_rows && batch_src + src > DM_TEXCACHE_BATCH_BYTES) break;
+            batch_src += src; batch_rows++; i++;
+            @autoreleasepool {
+                const char *reason = NULL;
+                int result;   // 0 ok, 1 failed, 2 skipped
+                NSString *sha = strlen(r->sha) == 64 ? @(r->sha) : nil;
+                if (r->unknown_whf) {
+                    result = 2; reason = "unknown-width-height-format-or-mips";
+                    g_tc_stats.skipped_unknown++;
+                } else if (!sha || r->source_size <= 0 ||
+                           !strcmp(r->kind, "none") || !strcmp(r->kind, "inline") ||
+                           !strcmp(r->kind, "unknown")) {
+                    result = 2; reason = !strcmp(r->kind, "inline") ? "inline-offset-unknown"
+                                       : "no-source-bytes";
+                    g_tc_stats.skipped_nosource++;
+                } else if (r->source_size > (int64_t)DM_TEXCACHE_MAX_SOURCE) {
+                    result = 1; reason = "source-too-large";
+                    g_tc_stats.failed++;
+                } else if ([built_sha containsObject:sha]) {
+                    result = 0; reason = "duplicate";
+                    g_tc_stats.duplicate++;
+                } else if ([done_ok containsObject:sha]) {
+                    const char *vr = NULL;
+                    uint8_t *v = dm_tc_cache_read(dir, r->sha, (uint64_t)r->source_size,
+                                                  !ckpt_complete, &vr);
+                    if (v) {
+                        free(v);
+                        result = 0; reason = ckpt_complete ? "resume-header-verified"
+                                                           : "resume-hash-verified";
+                        g_tc_stats.resume_verified++;
+                        if (ckpt_complete) g_tc_stats.resume_header_only++;
+                        [built_sha addObject:sha];
+                    } else {
+                        MLOG("[texcache] resume verify failed sha=%.12s reason=%s: rebuilding",
+                             r->sha, vr ?: "?");
+                        [done_ok removeObject:sha];
+                        result = -1;   // fall through to rebuild below
+                    }
+                } else result = -1;
+                if (result == -1) {   // extract, verify, persist; ok only if persisted
+                    if (!romfs_is_file) { result = 1; reason = "romfs-not-image"; g_tc_stats.failed++; }
+                    else {
+                        const char *er = NULL;
+                        uint8_t *raw = dm_tc_extract(romfs_fd, r, &er);
+                        if (!raw) { result = 1; reason = er ?: "extract"; g_tc_stats.failed++; }
+                        else {
+                            char hex[65]; dm_tc_sha256_hex(raw, (size_t)r->source_size, hex);
+                            if (strcmp(hex, r->sha)) {
+                                result = 1; reason = "hash-mismatch";
+                                g_tc_stats.failed++; g_tc_stats.hash_mismatch++;
+                            } else {
+                                uint64_t written = 0;
+                                if (dm_tc_cache_write(dir, r, raw, &written)) {
+                                    result = 0; reason = "built";
+                                    g_tc_stats.built++;
+                                    g_tc_stats.source_bytes += (uint64_t)r->source_size;
+                                    g_tc_stats.cache_bytes_written += written;
+                                    [built_sha addObject:sha];
+                                } else { result = 1; reason = "cache-write"; g_tc_stats.failed++; }
+                            }
+                            free(raw);
+                        }
+                    }
+                }
+                if (result == 1 && fail_logged++ < 8)
+                    MLOG("[texcache] first-failure row=%u %dx%d format=%d kind=%s reason=%s",
+                         i - 1, r->w, r->h, r->format, r->kind, reason ?: "?");
+                if (ckpt && sha && result != -1)
+                    fprintf(ckpt, "%s\t%s\t%s\n",
+                            result == 0 ? "ok" : result == 1 ? "fail" : "skip",
+                            r->sha, reason ?: "-");
+                g_tc_stats.build_done++;
+                dm_tc_prepare_tick(result);
+            }
+        }
+        g_tc_stats.batches++;
+        if (ckpt) { fflush(ckpt); fsync(fileno(ckpt)); g_tc_stats.fsyncs++; }
+        int dfd = open(dir.fileSystemRepresentation, O_RDONLY);
+        if (dfd >= 0) { fsync(dfd); close(dfd); g_tc_stats.fsyncs++; }
+        MLOG("[texcache] batch %llu textures done=%llu/%llu built=%llu duplicate=%llu "
+             "skipped_unknown=%llu skipped_nosource=%llu failed=%llu resume_verified=%llu "
+             "batch_rows=%u batch_source=%lluMB batch_ms=%.1f cache_written=%lluMB",
+             (unsigned long long)g_tc_stats.batches,
+             (unsigned long long)g_tc_stats.build_done,
+             (unsigned long long)g_tc_stats.build_total,
+             (unsigned long long)g_tc_stats.built,
+             (unsigned long long)g_tc_stats.duplicate,
+             (unsigned long long)g_tc_stats.skipped_unknown,
+             (unsigned long long)g_tc_stats.skipped_nosource,
+             (unsigned long long)g_tc_stats.failed,
+             (unsigned long long)g_tc_stats.resume_verified,
+             batch_rows, (unsigned long long)(batch_src >> 20),
+             (bp_now() - batch_t0) / 1e6,
+             (unsigned long long)(g_tc_stats.cache_bytes_written >> 20));
+        (void)batch_done0;
+        dm_tc_ram("texcache-batch");
+    }
+    if (ckpt) {
+        fprintf(ckpt, "# complete\tbuilt=%llu duplicate=%llu skipped_unknown=%llu "
+                      "skipped_nosource=%llu failed=%llu resume_verified=%llu\n",
+                (unsigned long long)g_tc_stats.built,
+                (unsigned long long)g_tc_stats.duplicate,
+                (unsigned long long)g_tc_stats.skipped_unknown,
+                (unsigned long long)g_tc_stats.skipped_nosource,
+                (unsigned long long)g_tc_stats.failed,
+                (unsigned long long)g_tc_stats.resume_verified);
+        fflush(ckpt); fsync(fileno(ckpt)); fclose(ckpt); g_tc_stats.fsyncs++;
+    }
+    // Page-warm pass over bundles: honest warm, not build.
+    g_tc_stats.warm_total = g_tc_nbundles;
+    uint32_t bi = 0;
+    uint8_t *warm_buf = malloc(1 << 20);
+    while (bi < g_tc_nbundles) {
+        uint64_t batch_t0 = bp_now(), batch_bytes = 0;
+        uint32_t batch_n = 0;
+        while (bi < g_tc_nbundles && batch_bytes < DM_TEXCACHE_BATCH_BYTES) {
+            int64_t off = g_tc_bundles[bi].off, size = g_tc_bundles[bi].size;
+            bi++; batch_n++;
+            int ok = romfs_is_file && warm_buf;
+            int64_t done = 0;
+            while (ok && done < size) {
+                size_t chunk = (size_t)MIN(size - done, (int64_t)(1 << 20));
+                if (dm_tc_pread_full(romfs_fd, warm_buf, chunk, off + done)) ok = 0;
+                else done += (int64_t)chunk;
+            }
+            if (ok) { g_tc_stats.warm_done++; g_tc_stats.warm_bytes += (uint64_t)size; }
+            else g_tc_stats.warm_failed++;
+            batch_bytes += (uint64_t)size;
+            dm_tc_prepare_tick(0);
+        }
+        MLOG("[texcache] warm batch bundles done=%llu/%llu failed=%llu warm_bytes=%lluMB "
+             "batch_bundles=%u batch_ms=%.1f (page-cache warm only, not a build)",
+             (unsigned long long)g_tc_stats.warm_done,
+             (unsigned long long)g_tc_stats.warm_total,
+             (unsigned long long)g_tc_stats.warm_failed,
+             (unsigned long long)(g_tc_stats.warm_bytes >> 20),
+             batch_n, (bp_now() - batch_t0) / 1e6);
+        dm_tc_ram("warm-batch");
+    }
+    free(warm_buf);
+    if (romfs_fd >= 0) close(romfs_fd);
+    free(g_tc_blocks); g_tc_blocks = NULL; g_tc_nblocks = 0; g_tc_blocks_bundle = -1;
+    free(g_tc_dec_block); g_tc_dec_block = NULL;
+    g_tc_dec_block_idx = UINT32_MAX; g_tc_dec_bundle = -1;
+    dm_tc_ram("texcache-after");
+    MLOG("[texcache] build done t=%.1fs textures total=%llu built=%llu duplicate=%llu "
+         "skipped_unknown=%llu skipped_nosource=%llu failed=%llu resume_verified=%llu "
+         "(header_only=%llu) source=%lluMB cache_written=%lluMB batches=%llu fsyncs=%llu "
+         "warm bundles=%llu/%llu warm_failed=%llu warm_bytes=%lluMB peak_bake_footprint=%lluMB "
+         "cache_dir=%s saves untouched",
+         (bp_now() - t0) / 1e9,
+         (unsigned long long)g_tc_stats.build_total,
+         (unsigned long long)g_tc_stats.built,
+         (unsigned long long)g_tc_stats.duplicate,
+         (unsigned long long)g_tc_stats.skipped_unknown,
+         (unsigned long long)g_tc_stats.skipped_nosource,
+         (unsigned long long)g_tc_stats.failed,
+         (unsigned long long)g_tc_stats.resume_verified,
+         (unsigned long long)g_tc_stats.resume_header_only,
+         (unsigned long long)(g_tc_stats.source_bytes >> 20),
+         (unsigned long long)(g_tc_stats.cache_bytes_written >> 20),
+         (unsigned long long)g_tc_stats.batches,
+         (unsigned long long)g_tc_stats.fsyncs,
+         (unsigned long long)g_tc_stats.warm_done,
+         (unsigned long long)g_tc_stats.warm_total,
+         (unsigned long long)g_tc_stats.warm_failed,
+         (unsigned long long)(g_tc_stats.warm_bytes >> 20),
+         (unsigned long long)(g_tc_stats.peak_footprint >> 20),
+         dir.UTF8String);
+}
+
+// ---- resident registry + capped LRU (cache-proven textures only) ----
+typedef struct {
+    uint64_t serial;
+    alias_key ak;
+    char sha[65];
+    id<MTLTexture> mt;          // strong while resident, nil when evicted
+    uint64_t bytes, last_frame, source_size;
+    int w, h, format, mips, resident;
+} dm_tc_entry;
+static dm_tc_entry *g_tc_entries;
+static uint32_t g_tc_nentries, g_tc_entries_cap;
+
+static int dm_tc_unity_bpp(int format) {   // supported evictable formats only
+    switch (format) {
+        case 4: return 4;    // RGBA32
+        case 1: return 1;    // Alpha8
+        default: return 0;   // RGB24/BC/other: cached on disk, never evicted here
+    }
+}
+static uint64_t dm_tc_linear_size(int w, int h, int mips, int bpp) {
+    uint64_t total = 0;
+    for (int l = 0; l < mips; l++)
+        total += (uint64_t)MAX(w >> l, 1) * (uint64_t)MAX(h >> l, 1) * (uint64_t)bpp;
+    return total;
+}
+static void dm_tc_recount_locked(void) {
+    uint64_t n = 0, bytes = 0;
+    for (uint32_t i = 0; i < g_tc_nentries; i++)
+        if (g_tc_entries[i].resident) { n++; bytes += g_tc_entries[i].bytes; }
+    g_tc_stats.registered_n = g_tc_nentries;
+    g_tc_stats.resident_n = n;
+    g_tc_stats.resident_bytes = bytes;
+    g_tc_stats.cap_bytes = dm_texcache_cap();
+}
+static dm_tc_entry *dm_tc_find_mt_locked(id<MTLTexture> mt) {
+    for (uint32_t i = 0; i < g_tc_nentries; i++)
+        if (g_tc_entries[i].resident && g_tc_entries[i].mt == mt) return &g_tc_entries[i];
+    return NULL;
+}
+static int dm_texcache_is_resident(id<MTLTexture> mt) {
+    if (!mt || !g_tc_nentries) return 0;
+    pthread_mutex_lock(&g_tc_mu);
+    int r = dm_tc_find_mt_locked(mt) != NULL;
+    pthread_mutex_unlock(&g_tc_mu);
+    return r;
+}
+static void dm_texcache_touch(id<MTLTexture> mt) {
+    if (!mt || !g_tc_nentries) return;
+    pthread_mutex_lock(&g_tc_mu);
+    dm_tc_entry *e = dm_tc_find_mt_locked(mt);
+    if (e) e->last_frame = atomic_load(&g_cur_frame);
+    pthread_mutex_unlock(&g_tc_mu);
+}
+static void dm_texcache_forget(uint64_t serial) {
+    if (!g_tc_nentries) return;
+    pthread_mutex_lock(&g_tc_mu);
+    for (uint32_t i = 0; i < g_tc_nentries;)
+        if (g_tc_entries[i].serial == serial) {
+            g_tc_entries[i].mt = nil;
+            g_tc_entries[i] = g_tc_entries[--g_tc_nentries];
+        } else i++;
+    dm_tc_recount_locked();
+    pthread_mutex_unlock(&g_tc_mu);
+}
+// Evict LRU registered textures until resident <= limit. Caller holds
+// g_tc_mu. Never evicts `keep`, never a texture touched this frame, and
+// only unregisters alias/serial entries still pointing at the texture;
+// the MTLTexture itself is released through defer_obj_release, which is
+// fence-checked against in-flight submissions.
+static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char *why) {
+    dm_tc_recount_locked();
+    uint64_t frame = atomic_load(&g_cur_frame);
+    while (g_tc_stats.resident_bytes > limit) {
+        dm_tc_entry *victim = NULL;
+        for (uint32_t i = 0; i < g_tc_nentries; i++) {
+            dm_tc_entry *e = &g_tc_entries[i];
+            if (!e->resident || e->mt == keep || e->last_frame >= frame) continue;
+            if (!victim || e->last_frame < victim->last_frame) victim = e;
+        }
+        if (!victim) break;
+        id<MTLTexture> mt = victim->mt;
+        pthread_mutex_lock(&g_smu);
+        if (hm_get_id(&g_alias, &victim->ak) == mt) {
+            void *old = nvn_hm_del(&g_alias, &victim->ak);
+            if (old) CFRelease(old);
+            if (g_alias_set) CFSetRemoveValue(g_alias_set, (__bridge const void *)mt);
+            g_alias_evicted++;
+        }
+        if (hm_get_id(&g_by_serial, &victim->serial) == mt) {
+            void *old = nvn_hm_del(&g_by_serial, &victim->serial);
+            if (old) CFRelease(old);
+        }
+        g_ser_gen++;
+        pthread_mutex_unlock(&g_smu);
+        defer_obj_release(mt);
+        victim->mt = nil;
+        victim->resident = 0;
+        g_tc_stats.evictions++;
+        g_tc_stats.evict_bytes += victim->bytes;
+        dm_tc_recount_locked();
+        static unsigned logged;
+        if (logged++ < 8 || g_tc_stats.evictions % 64 == 0)
+            MLOG("[texcache] evict why=%s ser=%llu %dx%d bytes=%lluMB resident=%lluMB cap=%lluMB evictions=%llu",
+                 why, (unsigned long long)victim->serial, victim->w, victim->h,
+                 (unsigned long long)(victim->bytes >> 20),
+                 (unsigned long long)(g_tc_stats.resident_bytes >> 20),
+                 (unsigned long long)(limit >> 20),
+                 (unsigned long long)g_tc_stats.evictions);
+    }
+}
+static void dm_texcache_pressure(int percent) {   // 50 avail<150MB, 25 memory warning
+    if (!dm_texcache_enabled() || !g_tc_nentries) return;
+    pthread_mutex_lock(&g_tc_mu);
+    uint64_t before = 0;
+    dm_tc_recount_locked(); before = g_tc_stats.resident_bytes;
+    dm_tc_enforce_locked(dm_texcache_cap() * (uint64_t)percent / 100, nil, "pressure");
+    if (before != g_tc_stats.resident_bytes)
+        MLOG("[texcache] pressure evict to %d%% cap: resident %lluMB -> %lluMB evictions=%llu",
+             percent, (unsigned long long)(before >> 20),
+             (unsigned long long)(g_tc_stats.resident_bytes >> 20),
+             (unsigned long long)g_tc_stats.evictions);
+    pthread_mutex_unlock(&g_tc_mu);
+}
+// Small win §6 #3: spare cap. Keep the re-upload spare only up to a size
+// cap (default 16 MiB, so the 8 MiB movie frame keeps its spare); larger
+// spares are retired instead of holding a second copy.
+static int dm_texcache_spare_keep(id<MTLTexture> old) {
+    const char *e = getenv("DM_PEAK_SPARE_MAX_MB");
+    long mb = e ? atol(e) : 16;
+    return !old || (int64_t)old.allocatedSize <= ((int64_t)mb << 20);
+}
+static uint64_t dm_texcache_spare_trim(void) {   // pressure: drop all spares
+    uint64_t bytes = 0; unsigned n = 0;
+    pthread_mutex_lock(&g_smu);
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+        if (!g_by_serial.vals[i]) continue;
+        id holder = (__bridge id)g_by_serial.vals[i];
+        if (![holder isKindOfClass:[NvPkg class]]) continue;
+        NvPkg *pk = holder;
+        if (pk->spare) {
+            bytes += pk->spare.allocatedSize; n++;
+            defer_obj_release(pk->spare);
+            pk->spare = nil; pk->spare_fence = 0;
+        }
+    }
+    if (n) g_ser_gen++;
+    pthread_mutex_unlock(&g_smu);
+    pthread_mutex_lock(&g_tc_mu);
+    g_tc_stats.spare_trimmed += n;
+    g_tc_stats.spare_trim_bytes += bytes;
+    pthread_mutex_unlock(&g_tc_mu);
+    return bytes;
+}
+// Small win §6 #4: release idle upload staging slot blocks under
+// pressure, only when no upload batch is in flight.
+static uint64_t dm_texcache_staging_trim(void) {
+    if (g_up_cb || atomic_load(&g_up_pending)) return 0;
+    uint64_t bytes = 0;
+    for (int i = 0; i < 3; i++) {
+        if (g_up_slot_blk[i] && g_up_slot_blk[i] != g_up_block) {
+            bytes += g_up_slot_blk[i].length;
+            defer_obj_release(g_up_slot_blk[i]);
+            g_up_slot_blk[i] = nil;
+        }
+    }
+    pthread_mutex_lock(&g_tc_mu);
+    if (bytes) { g_tc_stats.staging_trimmed++; g_tc_stats.staging_trim_bytes += bytes; }
+    pthread_mutex_unlock(&g_tc_mu);
+    return bytes;
+}
+// Upload cache linear bytes into a fresh private texture (reload /
+// initial-content-missing path). Synchronous and bounded to one texture;
+// the wait is the stall the watcher counts.
+static int dm_tc_upload_linear(const tex_t *t, id<MTLTexture> mt,
+                               const uint8_t *raw, const dm_tc_row *r) {
+    int bpp = dm_tc_unity_bpp(r->format);
+    if (!bpp || !g_q) return 0;
+    id<MTLBuffer> stg = [g_dev newBufferWithBytes:raw length:(NSUInteger)r->source_size
+                                          options:MTLResourceStorageModeShared];
+    if (!stg) return 0;
+    res_add(stg);
+    id<MTLCommandBuffer> cb = [g_q commandBuffer];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    size_t off = 0;
+    for (int l = 0; l < r->mips; l++) {
+        uint32_t w = MAX((uint32_t)r->w >> l, 1u), h = MAX((uint32_t)r->h >> l, 1u);
+        size_t row = (size_t)w * (size_t)bpp;
+        [b copyFromBuffer:stg sourceOffset:off sourceBytesPerRow:row
+            sourceBytesPerImage:row * h sourceSize:MTLSizeMake(w, h, 1)
+              toTexture:mt destinationSlice:0 destinationLevel:(NSUInteger)l
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+        off += row * h;
+    }
+    [b endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    defer_obj_release(stg);
+    (void)t;
+    return cb.error == nil;
+}
+// Ordinary-texture creation hook (tex_mtl_): prove cache backing by
+// deswizzling the guest bytes and hashing them against the manifest,
+// then run today's initial-content path unchanged. Returns 1 when the
+// texture content is handled (initial upload or cache upload), 0 when
+// the caller must zero-fill exactly as today.
+static int dm_texcache_initial(const tex_t *t, id<MTLTexture> mt) {
+    if (!dm_texcache_enabled() || !t->mem || !t->pool || t->has_layout ||
+        t->d.samples > 1 || t->d.target != 1 || fmt_compressed(t->d.format) ||
+        fmt_depth(t->d.format) ||
+        (t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE |
+                       NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
+                       NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_DISPLAY |
+                       NVN_TEXTURE_FLAGS_VIDEO_DECODE)) ||
+        tex_cpu_written(t->serial)) {
+        return legacy_initial_content(t, mt);
+    }
+    pthread_mutex_lock(&g_tc_mu);
+    int have_manifest = dm_tc_parse_manifest();
+    pthread_mutex_unlock(&g_tc_mu);
+    if (!have_manifest) return legacy_initial_content(t, mt);
+    int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    int levels = t->d.levels ? t->d.levels : 1;
+    if (!bpb || bw != 1 || bh != 1) return legacy_initial_content(t, mt);
+    uint64_t linear = dm_tc_linear_size((int)t->d.width, (int)t->d.height, levels, bpb);
+    pthread_mutex_lock(&g_tc_mu);
+    int candidate = [g_tc_sizes containsObject:@(linear)];
+    pthread_mutex_unlock(&g_tc_mu);
+    if (!candidate) return legacy_initial_content(t, mt);
+    // Deswizzle + hash the guest bytes (candidate sizes only).
+    CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
+    int ok = 1;
+    for (int l = 0; ok && l < levels; l++) {
+        uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u);
+        size_t pitch = (size_t)w * (size_t)bpb;
+        uint8_t *buf = malloc(pitch * h);
+        if (!buf || nvn_deswizzle(&t->d, (unsigned)l, 0, t->mem, buf, pitch)) ok = 0;
+        else CC_SHA256_Update(&ctx, buf, (CC_LONG)(pitch * h));
+        free(buf);
+    }
+    if (!ok) return legacy_initial_content(t, mt);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[65];
+    for (unsigned i = 0; i < sizeof digest; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    hex[64] = 0;
+    pthread_mutex_lock(&g_tc_mu);
+    NSNumber *idx = g_tc_by_sha[@(hex)];
+    dm_tc_row row; memset(&row, 0, sizeof row);
+    int match = idx && (row = g_tc_rows[idx.unsignedIntValue], 1) &&
+                row.w == (int)t->d.width && row.h == (int)t->d.height &&
+                row.mips == levels && row.dimension == 2   // Unity TextureDimension Tex2D && row.image_count == 1 &&
+                dm_tc_unity_bpp(row.format) == bpb &&
+                (uint64_t)row.source_size == linear && !row.unknown_whf;
+    pthread_mutex_unlock(&g_tc_mu);
+    if (!match) {
+        pthread_mutex_lock(&g_tc_mu); g_tc_stats.misses++; g_tc_stats.fallbacks++;
+        pthread_mutex_unlock(&g_tc_mu);
+        return legacy_initial_content(t, mt);
+    }
+    NSString *dir = dm_tc_cache_dir();
+    struct stat cst;
+    if (!dir || stat(dm_tc_cache_path(dir, hex).fileSystemRepresentation, &cst)) {
+        pthread_mutex_lock(&g_tc_mu); g_tc_stats.cache_missing++; g_tc_stats.fallbacks++;
+        pthread_mutex_unlock(&g_tc_mu);
+        return legacy_initial_content(t, mt);
+    }
+    // Proven cache-backed: register, then today's upload (identical bytes).
+    alias_key ak; memset(&ak, 0, sizeof ak);
+    ak.pool = (uint64_t)(uintptr_t)t->pool; ak.off = t->off; ak.d = t->d;
+    nvn2_rgba8_alias(&ak);
+    pthread_mutex_lock(&g_tc_mu);
+    if (g_tc_nentries == g_tc_entries_cap) {
+        g_tc_entries_cap = g_tc_entries_cap ? g_tc_entries_cap * 2 : 256;
+        g_tc_entries = realloc(g_tc_entries, g_tc_entries_cap * sizeof *g_tc_entries);
+    }
+    dm_tc_entry *e = NULL;
+    if (g_tc_entries) {
+        e = &g_tc_entries[g_tc_nentries++];
+        memset(e, 0, sizeof *e);
+        e->serial = t->serial; e->ak = ak;
+        snprintf(e->sha, sizeof e->sha, "%s", hex);
+        e->mt = mt; e->bytes = mt.allocatedSize;
+        e->last_frame = atomic_load(&g_cur_frame);
+        e->source_size = (uint64_t)row.source_size;
+        e->w = row.w; e->h = row.h; e->format = row.format; e->mips = row.mips;
+        e->resident = 1;
+    }
+    g_tc_stats.hits++;
+    dm_tc_recount_locked();
+    pthread_mutex_unlock(&g_tc_mu);
+    int handled = legacy_initial_content(t, mt);
+    if (!handled) {   // guest bytes proven but not published: load from cache
+        const char *reason = NULL;
+        uint8_t *raw = dm_tc_cache_read(dir, hex, linear, 1, &reason);
+        if (raw && dm_tc_upload_linear(t, mt, raw, &row)) {
+            handled = 1;
+            pthread_mutex_lock(&g_tc_mu); g_tc_stats.reloads++; pthread_mutex_unlock(&g_tc_mu);
+            MLOG("[texcache] initial load from cache ser=%llu %dx%d (guest initial content not published)",
+                 (unsigned long long)t->serial, row.w, row.h);
+        } else {
+            pthread_mutex_lock(&g_tc_mu);
+            g_tc_stats.fallbacks++;
+            if (reason && !strcmp(reason, "cache-hash-mismatch")) g_tc_stats.hash_mismatch++;
+            pthread_mutex_unlock(&g_tc_mu);
+        }
+        free(raw);
+    }
+    pthread_mutex_lock(&g_tc_mu);
+    dm_tc_enforce_locked(dm_texcache_cap(), mt, "cap");
+    pthread_mutex_unlock(&g_tc_mu);
+    return handled;
+}
+// tex_mtl_ resolution hook for an evicted registered texture: reload
+// from the disk cache (hash-verified) and re-register alias+serial.
+static int dm_texcache_reload(const tex_t *t, id<MTLTexture> *out) {
+    *out = nil;
+    if (!dm_texcache_enabled() || !g_tc_nentries || t->d.target != 1) return 0;
+    alias_key ak; memset(&ak, 0, sizeof ak);
+    ak.pool = (uint64_t)(uintptr_t)t->pool; ak.off = t->off; ak.d = t->d;
+    nvn2_rgba8_alias(&ak);
+    pthread_mutex_lock(&g_tc_mu);
+    dm_tc_entry *found = NULL;
+    for (uint32_t i = 0; i < g_tc_nentries; i++) {
+        dm_tc_entry *e = &g_tc_entries[i];
+        if (!e->resident && e->serial == t->serial &&
+            !memcmp(&e->ak, &ak, sizeof ak)) { found = e; break; }
+    }
+    dm_tc_entry entry;
+    int have = found != NULL;
+    if (have) entry = *found;
+    pthread_mutex_unlock(&g_tc_mu);
+    if (!have) return 0;
+    uint64_t t0 = bp_now();
+    NSString *dir = dm_tc_cache_dir();
+    const char *reason = NULL;
+    uint8_t *raw = dir ? dm_tc_cache_read(dir, entry.sha, entry.source_size, 1, &reason) : NULL;
+    dm_tc_row row; memset(&row, 0, sizeof row);
+    row.w = entry.w; row.h = entry.h; row.format = entry.format;
+    row.mips = entry.mips; row.source_size = (int64_t)entry.source_size;
+    snprintf(row.sha, sizeof row.sha, "%s", entry.sha);
+    id<MTLTexture> mt = nil;
+    if (raw) {
+        MTLTextureDescriptor *d = tex_desc(t, 0);
+        mt = d ? [g_dev newTextureWithDescriptor:d] : nil;
+        if (mt) {
+            tex_tag_format(mt, t->d.format);
+            res_add(mt);
+            if (!dm_tc_upload_linear(t, mt, raw, &row)) mt = nil;
+        }
+    }
+    free(raw);
+    if (!mt) {
+        pthread_mutex_lock(&g_tc_mu);
+        g_tc_stats.fallbacks++;
+        if (reason && !strcmp(reason, "cache-hash-mismatch")) g_tc_stats.hash_mismatch++;
+        pthread_mutex_unlock(&g_tc_mu);
+        MLOG("[RED] [texcache] reload failed ser=%llu reason=%s: falling back to guest path",
+             (unsigned long long)t->serial, reason ?: "create");
+        return 0;
+    }
+    pthread_mutex_lock(&g_smu);
+    if (!g_alias_set) g_alias_set = CFSetCreateMutable(NULL, 0, NULL);
+    hm_put_id(&g_alias, &ak, mt);
+    CFSetAddValue(g_alias_set, (__bridge const void *)mt);
+    pthread_mutex_unlock(&g_smu);
+    tex_put(t->serial, mt);
+    double ms = (bp_now() - t0) / 1e6;
+    pthread_mutex_lock(&g_tc_mu);
+    for (uint32_t i = 0; i < g_tc_nentries; i++) {
+        dm_tc_entry *e = &g_tc_entries[i];
+        if (!e->resident && e->serial == t->serial && !strcmp(e->sha, entry.sha)) {
+            e->mt = mt; e->bytes = mt.allocatedSize; e->resident = 1;
+            e->last_frame = atomic_load(&g_cur_frame);
+            break;
+        }
+    }
+    g_tc_stats.reloads++;
+    if (ms > (double)g_tc_stats.reload_max_ms) g_tc_stats.reload_max_ms = (uint64_t)ms;
+    if (ms > 8) g_tc_stats.reload_stall8++;
+    dm_tc_enforce_locked(dm_texcache_cap(), mt, "cap-after-reload");
+    pthread_mutex_unlock(&g_tc_mu);
+    if (ms > 8)
+        MLOG("[texcache] reload stall ser=%llu %dx%d %.1fms reloads=%llu",
+             (unsigned long long)t->serial, entry.w, entry.h, ms,
+             (unsigned long long)g_tc_stats.reloads);
+    *out = mt;
+    return 1;
+}
+static void dm_texcache_stats_snapshot(dm_texcache_stats *out) {
+    pthread_mutex_lock(&g_tc_mu);
+    dm_tc_recount_locked();
+    *out = g_tc_stats;
+    pthread_mutex_unlock(&g_tc_mu);
+}

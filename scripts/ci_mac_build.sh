@@ -53,6 +53,12 @@ cp "$WORK/inputs/split/shader_map.tsv" "$WORK/inputs/split/shader_facts.tsv" \
    "$WORK/inputs/split/geo_pairs.tsv" "$GD/"
 cp "dm/games/$GAME/game.tsv" "$GD/game.tsv"
 wc -l "$GD/shader_map.tsv" "$GD/shader_pairs.tsv"
+# Texture manifest (private inputs texture/texture_manifest.tsv): hard
+# gate, census printed, packed as dm/texture_manifest.tsv by the overlay.
+test -f "$WORK/inputs/texture/texture_manifest.tsv" || { echo 'texture manifest missing in private inputs: gate fails'; exit 1; }
+cp "$WORK/inputs/texture/texture_manifest.tsv" "$GD/texture_manifest.tsv"
+wc -l "$GD/texture_manifest.tsv"
+shasum -a 256 "$GD/texture_manifest.tsv"
 
 # Weak Mac: J=2 shader parallelism.
 mkdir -p "$WORK/work/build/ios"
@@ -64,7 +70,7 @@ tail -20 "$LOG_DIR/dmsh.log"
 ls "$WORK/work/build/ios/dmsh_b"
 ls "$WORK/work/build/ios/dmsh_b"/b-* | wc -l
 
-printf 'DM_PRESENT_HZ=60\nDM_OPMODE=0\nDM_LAUNCHER=0\nDM_PEAK_TOUCH=1\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_SHOW_FPS=1\n' >> "$WORK/inputs/env.txt"
+printf 'DM_PRESENT_HZ=60\nDM_OPMODE=0\nDM_LAUNCHER=0\nDM_PEAK_TOUCH=1\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_TEXCACHE=1\nDM_TEXCACHE_CAP_MB=384\nDM_SHOW_FPS=1\n' >> "$WORK/inputs/env.txt"
 (cd "$ENGINE/dm/ios" && GAME="$GAME" W="$WORK/work" \
   PATCHED="$WORK/inputs/patched" \
   ROMFS="$WORK/inputs/shader-romfs" \
@@ -86,6 +92,8 @@ z = zipfile.ZipFile(sys.argv[1]); names = z.namelist()
 libs = [n for n in names if n.endswith('.metallib')]
 print('metallibs', len(libs)); assert len(libs) > 1000, len(libs)
 assert not any(n.endswith('romfs.img') for n in names)
+mans = [n for n in names if n.endswith('/dm/texture_manifest.tsv')]
+print('texture_manifest', mans); assert mans, 'dm/texture_manifest.tsv missing: gate fails'
 ids = [n for n in names if n.endswith('/romfs.id')]
 print('romfs.id', ids); assert ids, 'romfs.id missing'
 print(z.read(ids[0]).decode())
@@ -98,7 +106,8 @@ data = z.read(exe)
 for s in (b'[bake] whole-set enumeration', b'DM_BAKE', b'dm_bake_checkpoint.tsv',
           b'phys_footprint', b'peak blasphemy touch controls on', b'DM_PEAK_TOUCH',
           b'[peak] t=', b'[peak-spike]', b'[peak-black]', b'[peak-input]',
-          b'[peak-heart]', b'[peak-pressure]', b'[peak-crumb]', b'bake-v3',
+          b'[peak-heart]', b'[peak-pressure]', b'[peak-crumb]', b'bake-v4',
+          b'[texcache]', b'[peak-watch]', b'texture_manifest.tsv',
           b'checkpoint persisted', b'fragment/vertex-less',
           b'ATK', b'JUMP', b'HEAL', b'MENU', b'Cloud saves'):
     print(s, s in data); assert s in data, s

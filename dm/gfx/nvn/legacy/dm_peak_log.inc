@@ -150,6 +150,17 @@ static void dm_peak_pressure_purge(const char *reason, int force) {
     ghost1 = g_ghost.n;
     pthread_mutex_unlock(&g_smu);
     defer_drain();
+    // Real reclaimable bytes (audit §9): evict cache-proven resident
+    // textures to 50% of cap on low avail, 25% on memory warning; drop
+    // re-upload spares and idle upload staging slots. Guest-owned live
+    // textures are never touched here.
+    dm_texcache_pressure(force ? 25 : 50);
+    uint64_t spare_bytes = dm_texcache_spare_trim();
+    uint64_t staging_bytes = dm_texcache_staging_trim();
+    if (spare_bytes || staging_bytes)
+        MLOG("[peak-pressure] spare_trim=%lluMB staging_trim=%lluMB",
+             (unsigned long long)(spare_bytes >> 20),
+             (unsigned long long)(staging_bytes >> 20));
     pthread_mutex_lock(&g_deferred_mu);
     unsigned long def1 = (unsigned long)(g_deferred ? g_deferred.count : 0);
     pthread_mutex_unlock(&g_deferred_mu);
@@ -315,6 +326,7 @@ static void dm_peak_log_stat(unsigned long long frame, unsigned long long rss_mb
          (unsigned long long)(pk_cond_draw - pk_prev_cond_draw),
          (unsigned long long)pk_cond_unknown,
          (unsigned long long)pk_prim_fails);
+    dm_peak_watch_stat(frame);   // [peak-watch] named GPU slices + texcache counters (observe only)
     pk_prev_hit = cs.hits; pk_prev_miss = cs.misses; pk_prev_added = cs.added;
     pk_prev_samples = samples; pk_prev_presses = presses; pk_prev_drags = drags;
     pk_prev_draw = g_stat_draw;

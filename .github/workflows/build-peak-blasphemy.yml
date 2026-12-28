@@ -84,7 +84,7 @@ jobs:
           else
             gh release download inputs-v1 --repo Hithereniro/peak-blasphemy-data --pattern inputs.tar.gz --dir "$RUNNER_TEMP"
           fi
-          echo "168d606f5740bbb98ba29fb432fdfffd22cc1f9faff63513576be44555a1cdec  $RUNNER_TEMP/inputs.tar.gz" | shasum -a 256 -c -
+          echo "8d41ad022a7e8b8a8e3a65cf04e12b4bc32c7f026ca06e3155efaca925e60ce5  $RUNNER_TEMP/inputs.tar.gz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/inputs.tar.gz" -C "$RUNNER_TEMP/inputs"
           ls -la "$RUNNER_TEMP/inputs"
           test ! -e "$RUNNER_TEMP/inputs/romfs.img"
@@ -106,6 +106,33 @@ jobs:
              "$RUNNER_TEMP/inputs/split/geo_pairs.tsv" "$GD/"
           cp dm/games/$GAME/game.tsv "$GD/game.tsv"
           wc -l "$GD/shader_map.tsv" "$GD/shader_pairs.tsv"
+          # Texture manifest (private derived census, inputs/texture/):
+          # hard gate - no manifest, no IPA. Census counts printed for
+          # the gate checklist; the manifest itself is packed into the
+          # IPA as dm/texture_manifest.tsv by the overlay MAPS hook.
+          test -f "$RUNNER_TEMP/inputs/texture/texture_manifest.tsv" || { echo 'texture manifest missing in private inputs (texture/texture_manifest.tsv): gate fails'; exit 1; }
+          cp "$RUNNER_TEMP/inputs/texture/texture_manifest.tsv" "$GD/texture_manifest.tsv"
+          python3 - "$GD/texture_manifest.tsv" <<'PYEOF'
+          import csv, collections, hashlib, sys
+          path = sys.argv[1]
+          data = open(path, 'rb').read()
+          print('texture_manifest bytes', len(data), 'sha256', hashlib.sha256(data).hexdigest())
+          rows = list(csv.DictReader(data.decode().splitlines(), delimiter='\t'))
+          print('texture_manifest rows', len(rows))
+          print('texture_bundles', len({(r['bundle_path'], r['bundle_romfs_offset']) for r in rows}))
+          import json, os
+          summ = os.path.join(os.path.dirname(os.path.dirname(path)), 'texture', 'texture_manifest.summary.json')
+          # GD copy: summary sits beside inputs texture dir; CI passes manifest in GD, so also try inputs path
+          cands = [summ, os.environ.get('RUNNER_TEMP','') + '/inputs/texture/texture_manifest.summary.json']
+          for c in cands:
+              if os.path.exists(c):
+                  j = json.load(open(c)); print('bundles', j.get('bundles')); print('summary', {k: j.get(k) for k in ('texture_rows','bundles','source_bytes_total','rows_with_absolute_romfs_offset','manifest_sha256')}); break
+          print('source_bytes', sum(int(r['source_size'] or 0) for r in rows))
+          print('source_kind', dict(collections.Counter(r['source_kind'] for r in rows)))
+          print('formats', dict(collections.Counter(r['format'] for r in rows)))
+          print('absolute_offset_rows', sum(1 for r in rows if r['romfs_absolute_offset'] not in ('', '-1')))
+          print('unknown_whf_rows', sum(1 for r in rows if not r['width'] or not r['height'] or not r['format'] or not r['mip_count']))
+          PYEOF
       - name: classic shader build
         run: |
           mkdir -p "$RUNNER_TEMP/work/build/ios"
@@ -122,7 +149,7 @@ jobs:
       - name: build slim IPA (iPhone 11 defaults)
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          printf 'DM_PRESENT_HZ=60\nDM_OPMODE=0\nDM_LAUNCHER=0\nDM_PEAK_TOUCH=1\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_SHOW_FPS=1\n' >> "$RUNNER_TEMP/inputs/env.txt"
+          printf 'DM_PRESENT_HZ=60\nDM_OPMODE=0\nDM_LAUNCHER=0\nDM_PEAK_TOUCH=1\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_TEXCACHE=1\nDM_TEXCACHE_CAP_MB=384\nDM_SHOW_FPS=1\n' >> "$RUNNER_TEMP/inputs/env.txt"
           cat "$RUNNER_TEMP/inputs/env.txt"
           cd "$ENGINE/dm/ios"
           GAME="$GAME" W="$RUNNER_TEMP/work" \
@@ -148,6 +175,8 @@ jobs:
           print('metallibs', len(libs)); assert len(libs) > 1000, len(libs)
           assert not any(n.endswith('romfs.img') for n in names)
           ids=[n for n in names if n.endswith('/romfs.id')]; print('romfs.id',ids); assert ids, 'romfs.id missing'
+          mans=[n for n in names if n.endswith('/dm/texture_manifest.tsv')]; print('texture_manifest',mans); assert mans, 'dm/texture_manifest.tsv missing: gate fails'
+          print('texture_manifest lines', z.read(mans[0]).count(b'\n'))
           print(z.read(ids[0]).decode())
           pl = [n for n in names if n.count('/')==2 and n.endswith('/Info.plist')][0]
           info = plistlib.loads(z.read(pl))
@@ -158,7 +187,9 @@ jobs:
           for s in (b'[bake] whole-set enumeration', b'DM_BAKE', b'dm_bake_checkpoint.tsv',
                     b'phys_footprint', b'peak blasphemy touch controls on', b'DM_PEAK_TOUCH',
                     b'[peak] t=', b'[peak-spike]', b'[peak-black]', b'[peak-input]',
-                    b'[peak-heart]', b'[peak-pressure]', b'[peak-crumb]', b'bake-v3',
+                    b'[peak-heart]', b'[peak-pressure]', b'[peak-crumb]', b'bake-v4',
+                    b'[texcache]', b'[peak-watch]', b'texture_manifest.tsv',
+                    b'dm_texcache_checkpoint.tsv', b'DM_TEXCACHE_CAP_MB',
                     b'checkpoint persisted', b'fragment/vertex-less',
                     b'ATK', b'JUMP', b'HEAL', b'MENU', b'Cloud saves'):
               print(s, s in data); assert s in data, s

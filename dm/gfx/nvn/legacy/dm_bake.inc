@@ -110,11 +110,15 @@ static NSString *dm_bake_digest(NSData *data) {
 static NSString *dm_bake_identity(NSString *pairs_path) {
     char osbuild[128] = {0}; size_t size = sizeof osbuild;
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
-    NSString *raw = [NSString stringWithFormat:@"bake-v3\t%s\t%s\t%llu\t%s\t%@\t%@",
+    // bake-v4: identity also covers the texture manifest hash and the
+    // disk-cache format version, so a new manifest or cache format
+    // rebakes instead of skipping on a stale checkpoint. Saves untouched.
+    NSString *raw = [NSString stringWithFormat:@"bake-v4\t%s\t%s\t%llu\t%s\t%@\t%@\t%@\t%d",
         DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
         (unsigned long long)g_dev.registryID, osbuild,
         dm_bake_digest([NSData dataWithContentsOfFile:g_shmap_path]),
-        dm_bake_digest([NSData dataWithContentsOfFile:pairs_path])];
+        dm_bake_digest([NSData dataWithContentsOfFile:pairs_path]),
+        dm_texcache_manifest_digest(), dm_texcache_cache_version()];
     return dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
@@ -236,7 +240,9 @@ static void dm_bake_run(void) {
         NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
         if (c.count >= 2) { [seen_pairs addObject:line]; [pairs addObject:@[c[0], c[1]]]; }
     }
-    uint32_t total = (uint32_t)(keys.count + pairs.count * 2);
+    uint32_t tex_rows = 0, warm_bundles = 0;
+    dm_texcache_counts(&tex_rows, &warm_bundles);
+    uint32_t total = (uint32_t)(keys.count + pairs.count * 2) + tex_rows + warm_bundles;
     atomic_fetch_add(&g_prepare_total, total);
     if (atomic_load(&g_prepare_frontend)) atomic_store(&g_prepare_state, NVN_PREP_WORKING);
     { unsigned census[7] = {0};
@@ -246,9 +252,10 @@ static void dm_bake_run(void) {
            "(compute pipelines are baked; geometry/other has no Metal pipeline and is skipped, not failed)",
            census[0], census[1], census[3], census[4], census[5], census[6]); }
     MLOG("[bake] whole-set enumeration: %lu shaders from shader_map.tsv + %lu pairs x2 depth entries "
-         "= %u items (exact draw descriptors are not enumerable from bundled data; "
-         "recorded exact rows bake through the warm list)", (unsigned long)keys.count,
-         (unsigned long)pairs.count, total);
+         "+ %u texture manifest rows + %u bundle page-warm = %u items (exact draw descriptors "
+         "are not enumerable from bundled data; recorded exact rows bake through the warm list; "
+         "scenes/audio/video are page-warmed only, not pre-decompressed)", (unsigned long)keys.count,
+         (unsigned long)pairs.count, tex_rows, warm_bundles, total);
 
     dm_bake_ctx *ctxp = calloc(1, sizeof *ctxp);
     ctxp->done_ok = [NSMutableSet set]; ctxp->done_fail = [NSMutableSet set];
@@ -458,6 +465,12 @@ static void dm_bake_run(void) {
         [fnz removeAllObjects];
     }
 
+    // Phase 3: whole-game texture prepare to the lossless disk cache,
+    // bit by bit in capped batches, then the bundle page-warm pass.
+    // Progress/RAM/checkpoint inside dm_texcache.inc; failures are
+    // counted with reasons and never block the guest forever.
+    dm_texcache_build_and_warm();
+
     // Release every bake object before the guest starts.
     unsigned long kept = (unsigned long)keep.count;
     [keep removeAllObjects];
@@ -509,3 +522,159 @@ int dm_bake_gate_poll(uint32_t *total, uint32_t *done, uint32_t *failed, uint32_
     return s.state;
 }
 void dm_bake_gate_start(void) { mtl_prepare_start(); }
+
+// ---- watcher log (audit §11): observe only ----
+// One [peak-watch] line per 300-frame stat (called from dm_peak_log_stat,
+// DM_PEAK_LOG=0 disables). Read-only: snapshots and counters only, no
+// behaviour change, no allocation in the draw path. Any failure is
+// caught, counted in watch_dropped, and silent otherwise. Named slices:
+// root textures split cache/spare/ghost/rt-or-swapchain/other, root
+// buffers with staging/arenas/c1 sub-slices (already inside root
+// buffers, not added twice), non-resident pool no-copy buffers (the
+// accounting double-count slice), resident pool windows, drawables
+// (estimate: drawableSize x 4B x maximumDrawableCount), shader cache,
+// PSO counts, deferred releases, and residual = gpu_alloc - named.
+// The texcache build/resident counters ride the same line.
+static uint64_t g_watch_dropped;
+static void dm_peak_watch_stat(unsigned long long frame) {
+    @try { @autoreleasepool {
+        uint64_t gpu = g_dev ? g_dev.currentAllocatedSize : 0;
+        // Spare/ghost texture pointer sets from the serial tables.
+        CFMutableSetRef spare_set = CFSetCreateMutable(NULL, 0, NULL);
+        CFMutableSetRef ghost_set = CFSetCreateMutable(NULL, 0, NULL);
+        pthread_mutex_lock(&g_smu);
+        for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+            if (!g_by_serial.vals[i]) continue;
+            id holder = (__bridge id)g_by_serial.vals[i];
+            if ([holder isKindOfClass:[NvPkg class]] && ((NvPkg *)holder)->spare)
+                CFSetAddValue(spare_set, (__bridge const void *)((NvPkg *)holder)->spare);
+        }
+        unsigned ghost_n = g_ghost.n;
+        for (uint32_t i = 0; i < g_ghost.cap; i++) {
+            if (!g_ghost.vals[i]) continue;
+            id holder = (__bridge id)g_ghost.vals[i];
+            id<MTLTexture> gt = [holder isKindOfClass:[NvPkg class]]
+                ? ((NvPkg *)holder)->tex : (id<MTLTexture>)holder;
+            if (gt) CFSetAddValue(ghost_set, (__bridge const void *)gt);
+        }
+        pthread_mutex_unlock(&g_smu);
+        // Root walk (same canonicalisation as tex_format_stat).
+        pthread_mutex_lock(&g_res_mu);
+        NSArray *roots = g_res_objects ? g_res_objects.allObjects : @[];
+        pthread_mutex_unlock(&g_res_mu);
+        uint64_t root_tex = 0, root_buf = 0, root_other = 0;
+        uint64_t tex_cache = 0, tex_spare = 0, tex_ghost = 0, tex_rt = 0, tex_other = 0;
+        uint64_t tex_n = 0, buf_n = 0;
+        CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, NULL);
+        for (id<MTLResource> r in roots) {
+            if ([r conformsToProtocol:@protocol(MTLBuffer)]) {
+                const void *k = (__bridge const void *)r;
+                if (!CFSetContainsValue(seen, k)) { CFSetAddValue(seen, k); buf_n++; root_buf += r.allocatedSize; }
+                continue;
+            }
+            if (![r conformsToProtocol:@protocol(MTLTexture)]) { root_other += r.allocatedSize; continue; }
+            id<MTLTexture> mt = (id<MTLTexture>)r;
+            while (mt.parentTexture) mt = mt.parentTexture;
+            if (mt.buffer) {
+                const void *k = (__bridge const void *)mt.buffer;
+                if (!CFSetContainsValue(seen, k)) { CFSetAddValue(seen, k); buf_n++; root_buf += mt.buffer.allocatedSize; }
+                continue;
+            }
+            const void *k = (__bridge const void *)mt;
+            if (CFSetContainsValue(seen, k)) continue;
+            CFSetAddValue(seen, k);
+            tex_n++; root_tex += mt.allocatedSize;
+            if (dm_texcache_is_resident(mt)) tex_cache += mt.allocatedSize;
+            else if (CFSetContainsValue(spare_set, k)) tex_spare += mt.allocatedSize;
+            else if (CFSetContainsValue(ghost_set, k)) tex_ghost += mt.allocatedSize;
+            else if (mt.usage & MTLTextureUsageRenderTarget) tex_rt += mt.allocatedSize;
+            else tex_other += mt.allocatedSize;
+        }
+        CFRelease(seen); CFRelease(spare_set); CFRelease(ghost_set);
+        // Guest pools: resident windows are inside root buffers; the
+        // non-resident no-copy buffers are the named gap slice.
+        uint64_t pool_nonres = 0, pool_res = 0, dead_pool = 0;
+        int pools_live = 0, pools_res_n = 0;
+        pthread_mutex_lock(&g_mu);
+        pools_live = g_npool; pools_res_n = g_pool_res_n;
+        for (int i = 0; i < g_npool; i++) {
+            if (!g_pools[i].buf) continue;
+            if (g_pools[i].res) pool_res += g_pools[i].buf.length;
+            else pool_nonres += g_pools[i].buf.length;
+        }
+        for (id<MTLBuffer> b in g_dead_pools) dead_pool += b.length;
+        pthread_mutex_unlock(&g_mu);
+        // Drawables estimate from the layer (never takes a drawable).
+        uint64_t drawable_est = 0; unsigned drawable_n = 0;
+        CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
+        if (layer) {
+            drawable_n = (unsigned)layer.maximumDrawableCount;
+            drawable_est = (uint64_t)(layer.drawableSize.width * layer.drawableSize.height) * 4 * drawable_n;
+        }
+        uint64_t staging = 0;
+        for (int i = 0; i < 3; i++) if (g_up_slot_blk[i]) staging += g_up_slot_blk[i].length;
+        uint64_t arenas = (uint64_t)((g_arenas ? g_arenas.count : 0) +
+                                     (g_sub_arenas ? g_sub_arenas.count : 0)) * (4ull << 20);
+        uint64_t deferred_n = 0, deferred_bytes = 0;
+        pthread_mutex_lock(&g_deferred_mu);
+        deferred_n = g_deferred ? g_deferred.count : 0;
+        for (NvDeferredRelease *d in g_deferred) deferred_bytes += d->direct_bytes;
+        pthread_mutex_unlock(&g_deferred_mu);
+        nvn_cache_status cs; nvn_cache_snapshot(&cs);
+        dm_texcache_stats tc; dm_texcache_stats_snapshot(&tc);
+        uint64_t named = root_tex + root_buf + root_other + pool_nonres + drawable_est;
+        int64_t residual = (int64_t)gpu - (int64_t)named;
+        MLOG("[peak-watch] frame=%llu gpu=%lluMB root_tex=%lluMB/%llu "
+             "(cache=%llu spare=%llu ghost=%llu rt_or_swapchain=%llu other_asset=%llu) "
+             "root_buf=%lluMB/%llu (staging_slots=%llu arenas=%llu c1=%llu pool_windows=%llu) "
+             "root_other=%lluMB pool_nonresident=%lluMB pools=%d/%d dead_pools=%lluMB "
+             "drawables_est=%lluMB/%u shader_cache=%lu pso=%u pso_fail=%u archive_added=%llu "
+             "deferred=%llu/%lluMB ghost_n=%u residual=%lldMB watch_dropped=%llu "
+             "texcache manifest=%llu rows=%llu bundles=%llu build done=%llu/%llu built=%llu "
+             "dup=%llu skip_unknown=%llu skip_nosource=%llu failed=%llu resume=%llu "
+             "warm=%llu/%llu cap=%lluMB resident=%lluMB/%llu registered=%llu "
+             "hits=%llu misses=%llu fallbacks=%llu hash_mismatch=%llu cache_missing=%llu "
+             "evictions=%llu evict=%lluMB reloads=%llu reload_max=%llums stall8=%llu",
+             frame, (unsigned long long)(gpu >> 20),
+             (unsigned long long)(root_tex >> 20), (unsigned long long)tex_n,
+             (unsigned long long)(tex_cache >> 20), (unsigned long long)(tex_spare >> 20),
+             (unsigned long long)(tex_ghost >> 20), (unsigned long long)(tex_rt >> 20),
+             (unsigned long long)(tex_other >> 20),
+             (unsigned long long)(root_buf >> 20), (unsigned long long)buf_n,
+             (unsigned long long)(staging >> 20), (unsigned long long)(arenas >> 20),
+             (unsigned long long)(g_c1_alloc_bytes >> 20),
+             (unsigned long long)(pool_res >> 20),
+             (unsigned long long)(root_other >> 20),
+             (unsigned long long)(pool_nonres >> 20), pools_res_n, pools_live,
+             (unsigned long long)(dead_pool >> 20),
+             (unsigned long long)(drawable_est >> 20), drawable_n,
+             (unsigned long)(g_shcache ? g_shcache.count : 0),
+             g_pso.n, g_pso_fail.n, (unsigned long long)cs.added,
+             (unsigned long long)deferred_n, (unsigned long long)(deferred_bytes >> 20),
+             ghost_n, (long long)(residual >> 20),
+             (unsigned long long)g_watch_dropped,
+             (unsigned long long)tc.manifest_present,
+             (unsigned long long)tc.manifest_rows,
+             (unsigned long long)tc.manifest_bundles,
+             (unsigned long long)tc.build_done, (unsigned long long)tc.build_total,
+             (unsigned long long)tc.built, (unsigned long long)tc.duplicate,
+             (unsigned long long)tc.skipped_unknown,
+             (unsigned long long)tc.skipped_nosource,
+             (unsigned long long)tc.failed,
+             (unsigned long long)tc.resume_verified,
+             (unsigned long long)tc.warm_done, (unsigned long long)tc.warm_total,
+             (unsigned long long)(tc.cap_bytes >> 20),
+             (unsigned long long)(tc.resident_bytes >> 20),
+             (unsigned long long)tc.resident_n,
+             (unsigned long long)tc.registered_n,
+             (unsigned long long)tc.hits, (unsigned long long)tc.misses,
+             (unsigned long long)tc.fallbacks,
+             (unsigned long long)tc.hash_mismatch,
+             (unsigned long long)tc.cache_missing,
+             (unsigned long long)tc.evictions,
+             (unsigned long long)(tc.evict_bytes >> 20),
+             (unsigned long long)tc.reloads,
+             (unsigned long long)tc.reload_max_ms,
+             (unsigned long long)tc.reload_stall8);
+    } } @catch (NSException *e) { g_watch_dropped++; }
+}
