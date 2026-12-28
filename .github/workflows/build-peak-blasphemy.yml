@@ -52,13 +52,18 @@ jobs:
         run: |
           sw_vers; sysctl -n machdep.cpu.brand_string || true; sysctl -n hw.ncpu hw.memsize || true; df -h / | tail -1
           ls /Applications | grep -i xcode || true
-          XC=$(ls -d /Applications/Xcode_27.2.app /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | head -1)
+          # Newest Xcode, not oldest: head -1 picked Xcode_26.0.1 whose iOS
+          # platform is not installed on the macos-latest image (xcodebuild
+          # destination error, run 52198679433). sort -V puts newest last.
+          XC=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -1)
           echo "selected Xcode: $XC"
           test -n "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           export DEVELOPER_DIR="$XC/Contents/Developer"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+          ls "$XC/Contents/Developer/Platforms" || true
+          xcodebuild -showsdks | grep -i ios || true
           python3 --version
           command -v xcodegen >/dev/null || brew install xcodegen
           command -v zstd >/dev/null || brew install zstd
