@@ -35,12 +35,13 @@ static void *g_pk_rt_set_raw;   // void*: ARC forbids modifying an externally-re
 static pthread_mutex_t g_pk_rt_mu = PTHREAD_MUTEX_INITIALIZER;
 static void dm_peak_rt_note(id<MTLTexture> mt) {
     if (!mt || !dm_peak_ramlog_on()) return;
-    while (mt.parentTexture) mt = mt.parentTexture;
+    id<MTLTexture> root = mt;   // ARC: parameter is externally-retained, cannot reassign
+    while (root.parentTexture) root = root.parentTexture;
     pthread_mutex_lock(&g_pk_rt_mu);
     if (!g_pk_rt_set_raw) g_pk_rt_set_raw = (void *)CFSetCreateMutable(NULL, 0, NULL);
     CFMutableSetRef rt_set = (CFMutableSetRef)g_pk_rt_set_raw;
     if (CFSetGetCount(rt_set) > 8192) CFSetRemoveAllValues(rt_set);
-    CFSetAddValue(rt_set, (__bridge const void *)mt);
+    CFSetAddValue(rt_set, (__bridge const void *)root);
     pthread_mutex_unlock(&g_pk_rt_mu);
 }
 static int dm_peak_log_on(void) {
