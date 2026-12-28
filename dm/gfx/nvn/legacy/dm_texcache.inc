@@ -1107,7 +1107,7 @@ static int dm_texcache_initial(const tex_t *t, id<MTLTexture> mt) {
     dm_tc_row row; memset(&row, 0, sizeof row);
     int match = idx && (row = g_tc_rows[idx.unsignedIntValue], 1) &&
                 row.w == (int)t->d.width && row.h == (int)t->d.height &&
-                row.mips == levels && row.dimension == 2   // Unity TextureDimension Tex2D && row.image_count == 1 &&
+                row.mips == levels && row.dimension == 2 /* Unity Tex2D */ && row.image_count == 1 &&
                 dm_tc_unity_bpp(row.format) == bpb &&
                 (uint64_t)row.source_size == linear && !row.unknown_whf;
     pthread_mutex_unlock(&g_tc_mu);
