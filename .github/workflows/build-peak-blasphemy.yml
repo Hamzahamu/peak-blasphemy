@@ -229,7 +229,7 @@ jobs:
                     b'category=pipelines_archive', b'category=pipelines_runtime',
                     b'runtime pipeline archive MISS', b'checkpoint_ok_only_if_persisted=1',
                     b'dm_texcache_checkpoint.tsv', b'DM_TEXCACHE_CAP_MB',
-                    b'checkpoint persisted', b'fragment/vertex-less',
+                    b'checkpoint persisted', b'fragment-missing',
                     b'[peak-ram]', b'[peak-ram-end]', b'DM_PEAK_RAMLOG',
                     b'unnamed_footprint', b'unnamed_metal', b'padded_source',
                     b'rt_tagged', b'attempts_sum_ok', b'persistence failed shard',
