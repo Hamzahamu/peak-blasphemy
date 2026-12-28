@@ -369,8 +369,10 @@ def classic_engine(cache):
                     '}\n'
                     'static int boot_env(void) {')
             replace('dm/ios/Sources/main.m',
-                    '    if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);',
                     '    if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
+                    '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);',
+                    '    if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
+                    '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
                     '    dm_peak_install_handlers();   // peak: exception + memory-warning logging/purge')
             # primitive_id fallback entry (main0_p, built by dmsh_build below)
             replace(legacy_renderer,
