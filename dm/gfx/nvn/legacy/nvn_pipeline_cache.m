@@ -100,7 +100,7 @@ static void cache_init(id<MTLDevice> device) {
         NSProcessInfo.processInfo.operatingSystemVersionString]];
     NSArray *files = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dm error:nil] sortedArrayUsingSelector:@selector(compare:)];
     BOOL has_main = NO;
-    for (NSString *name in files) if ([name hasSuffix:@".fixups.tsv"] || [@["shader_map.tsv", @"c1_full.tsv"] containsObject:name]) {
+    for (NSString *name in files) if ([name hasSuffix:@".fixups.tsv"] || [@[@"shader_map.tsv", @"c1_full.tsv"] containsObject:name]) {
         [identity addObject:name]; [identity addObject:file_digest([dm stringByAppendingPathComponent:name])];
         if ([name isEqualToString:@"main.fixups.tsv"]) has_main = YES;
     }
