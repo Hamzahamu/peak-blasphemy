@@ -61,7 +61,7 @@ test -f "$WORK/inputs/texture/bundle_manifest.tsv" || { echo 'bundle manifest mi
 cp "$WORK/inputs/texture/bundle_manifest.tsv" "$GD/bundle_manifest.tsv"
 wc -l "$GD/texture_manifest.tsv" "$GD/bundle_manifest.tsv"
 shasum -a 256 "$GD/texture_manifest.tsv" "$GD/bundle_manifest.tsv"
-echo '[peak-coverage] census bundles=1408 files=1428 scene=718 audio_fmod_bank=79 video=20 textures=4211 shaders=4409 pairs=2177x2 compute=56 warm_seed=229 meshes=254'
+echo '[peak-coverage] census bundles=1408 files=1428 scene=718 audio_fmod_bank=79 video=20 textures=4211 shaders=4409 pairs=2177x2depthx2color=8708 compute=56 warm_seed=229 meshes=254'
 
 # Weak Mac: J=2 shader parallelism.
 mkdir -p "$WORK/work/build/ios"

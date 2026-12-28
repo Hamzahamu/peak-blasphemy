@@ -122,7 +122,7 @@ jobs:
           bundles = sum(int(r['is_bundle']) for r in rows)
           print('bundle_manifest bytes', len(data), 'sha256', hashlib.sha256(data).hexdigest())
           print('bundle_manifest rows', len(rows), 'bundles', bundles, 'categories', cats)
-          print('[peak-coverage] census bundles=1408 files=1428 scene=718 audio_fmod_bank=79 video=20 font=1 other_bundle=590 metadata_catalog=8 nonbundle_other=12 textures=4211 in_bundles=4158 shaders=4409 pairs=2177x2 compute=56 warm_seed=229 meshes=254')
+          print('[peak-coverage] census bundles=1408 files=1428 scene=718 audio_fmod_bank=79 video=20 font=1 other_bundle=590 metadata_catalog=8 nonbundle_other=12 textures=4211 in_bundles=4158 shaders=4409 pairs=2177x2depthx2color=8708 compute=56 warm_seed=229 meshes=254')
           assert len(rows) == 1428 and bundles == 1408, (len(rows), bundles)
           assert cats == {'scene':718,'audio_fmod_bank':79,'video':20,'font':1,'other_bundle':590,'metadata_catalog':8,'nonbundle_other':12}, cats
           PYEOF
@@ -212,12 +212,14 @@ jobs:
                     b'[peak-heart]', b'[peak-pressure]', b'[peak-crumb]', b'bake-v4',
                     b'[texcache]', b'[peak-watch]', b'texture_manifest.tsv',
                     b'[peak-coverage]', b'category=textures total=4211', b'category=bundles total=1408',
-                    b'category=shaders total=4409', b'category=pairs_canonical total=4354',
-                    b'category=compute total=56', b'category=warm_seed total=229',
+                    b'category=shaders total=4409', b'category=pipelines_canonical total=8708',
+                    b'category=pipelines_compute total=56', b'category=pipelines_warm_seed total=229',
                     b'category=scenes total=718', b'category=audio_fmod_bank total=79',
                     b'category=video total=20', b'category=meshes total=254',
                     b'warm-only-not-prebuilt', b'dm_coverage_missing.tsv', b'bundle_manifest.tsv',
                     b'verdict=', b'gameplay_gate=held-until-verified',
+                    b'category=pipelines_archive', b'category=pipelines_runtime',
+                    b'runtime pipeline archive MISS', b'checkpoint_ok_only_if_persisted=1',
                     b'dm_texcache_checkpoint.tsv', b'DM_TEXCACHE_CAP_MB',
                     b'checkpoint persisted', b'fragment/vertex-less',
                     b'ATK', b'JUMP', b'HEAL', b'MENU', b'Cloud saves'):

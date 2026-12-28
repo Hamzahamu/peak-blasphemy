@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 15
+OVERLAY_VERSION = 16
 
 
 def say(message):
@@ -466,7 +466,22 @@ def classic_engine(cache):
             replace(legacy_renderer,
                     'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {',
                     'static int g_pso_quiet;   // bake canonical phase: failures counted + first 8 logged there, not one RED line each\n'
+                    'static void dm_peak_pso_miss_note(const char *, const char *, unsigned long, unsigned long, unsigned long, unsigned long);   // [peak-coverage] runtime archive-miss failure log, defined in dm_bake.inc\n'
                     'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {')
+            # Runtime pipeline coverage: archive miss in pso_build after
+            # the bake gate logs a [peak-coverage] failure with identity
+            # (dm_bake.inc); compile still proceeds, never silent.
+            replace(legacy_renderer,
+                    '    id<MTLRenderPipelineState> ps = nvn_cached_render_specialized(g_dev, d, specialized, error);',
+                    '    nvn_cache_status cov_before; nvn_cache_snapshot(&cov_before);\n'
+                    '    id<MTLRenderPipelineState> ps = nvn_cached_render_specialized(g_dev, d, specialized, error);\n'
+                    '    { nvn_cache_status cov_after; nvn_cache_snapshot(&cov_after);\n'
+                    '      if (cov_after.misses > cov_before.misses)\n'
+                    '          dm_peak_pso_miss_note(vs->key, fs ? fs->key : "-",\n'
+                    '              (unsigned long)d.colorAttachments[0].pixelFormat,\n'
+                    '              (unsigned long)d.depthAttachmentPixelFormat,\n'
+                    '              (unsigned long)d.stencilAttachmentPixelFormat,\n'
+                    '              (unsigned long)d.inputPrimitiveTopology); }')
             replace(legacy_renderer,
                     '    if (!ps) MLOG("[RED] Pipeline descriptor rejected',
                     '    if (!ps && fs && fs->fn_p && d.fragmentFunction != fs->fn_p &&\n'

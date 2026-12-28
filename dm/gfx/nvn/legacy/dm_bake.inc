@@ -59,6 +59,29 @@ int dm_bake_enabled(void) {
 }
 static _Atomic int g_bake_armed;
 static void dm_bake_arm(void) { atomic_store(&g_bake_armed, dm_bake_enabled()); }
+// Runtime pipeline coverage (Hamza order 2026-12-28): after the
+// first-launch gate, any pipeline archive miss during gameplay is a
+// coverage failure, logged with identity (pair keys + formats +
+// depth), rate-limited (first 32, then every 100th), counted in the
+// watcher. The pipeline still compiles to avoid crash/black, but
+// never silently: exact runtime descriptors are not enumerable
+// pre-draw, so this miss log is the proof mechanism, not a 100% claim.
+static _Atomic int g_bake_gate_done;
+static _Atomic uint64_t g_runtime_pso_miss, g_runtime_pso_miss_logged;
+static void dm_peak_pso_miss_note(const char *vs_key, const char *fs_key,
+                                  unsigned long cfmt, unsigned long dfmt,
+                                  unsigned long sfmt, unsigned long topology) {
+    if (!atomic_load(&g_bake_gate_done)) return;   // bake/warm compiles are the build, not runtime misses
+    uint64_t n = atomic_fetch_add(&g_runtime_pso_miss, 1) + 1;
+    if (n <= 32 || n % 100 == 0) {
+        atomic_fetch_add(&g_runtime_pso_miss_logged, 1);
+        MLOG("[RED] [peak-coverage] runtime pipeline archive MISS #%llu vs=%s fs=%s "
+             "color_format=%lu depth_format=%lu stencil_format=%lu topology=%lu "
+             "status=coverage-failure-compiled-on-arrival-not-hidden",
+             (unsigned long long)n, vs_key ?: "-", fs_key ?: "-",
+             cfmt, dfmt, sfmt, topology);
+    }
+}
 
 static uint64_t dm_bake_footprint(void) {
     task_vm_info_data_t info; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
@@ -249,7 +272,7 @@ static void dm_bake_run(void) {
     }
     uint32_t tex_rows = 0, warm_bundles = 0;
     dm_texcache_warm_counts(&tex_rows, &warm_bundles);   // warm = every romfs file (1428)
-    uint32_t total = (uint32_t)(keys.count + pairs.count * 2) + tex_rows + warm_bundles;
+    uint32_t total = (uint32_t)(keys.count + pairs.count * 4) + tex_rows + warm_bundles;   // pairs x2 depth x2 color
     atomic_fetch_add(&g_prepare_total, total);
     if (atomic_load(&g_prepare_frontend)) atomic_store(&g_prepare_state, NVN_PREP_WORKING);
     unsigned census[7] = {0};
@@ -259,7 +282,7 @@ static void dm_bake_run(void) {
       MLOG("[bake] shader stages vertex=%u pixel=%u hull=%u domain=%u compute=%u other=%u "
            "(compute pipelines are baked; geometry/other has no Metal pipeline and is skipped, not failed)",
            census[0], census[1], census[3], census[4], census[5], census[6]); }
-    MLOG("[bake] whole-set enumeration: %lu shaders from shader_map.tsv + %lu pairs x2 depth entries "
+    MLOG("[bake] whole-set enumeration: %lu shaders from shader_map.tsv + %lu pairs x2 depth entries x2 color formats (RGBA16F,BGRA8; Depth32Float_Stencil8, 1 sample, triangle, no blend) "
          "+ %u texture manifest rows + %u whole-game file page-warm = %u items (exact draw descriptors "
          "are not enumerable from bundled data; recorded exact rows bake through the warm list; "
          "scenes/audio/video are page-warmed only, not pre-decompressed)", (unsigned long)keys.count,
@@ -363,13 +386,19 @@ static void dm_bake_run(void) {
          (unsigned long)keep.count, (bp_now() - t0) / 1e9);
     dm_bake_ram("after-shaders", 0);
 
-    // Phase 2: every derivable pipeline descriptor (pairs x both depth
-    // entries, canonical base state), captured by the binary archive.
+    // Phase 2: every derivable pipeline descriptor, bit by bit to the
+    // storage archive: pairs 2177 x2 depth entries (entry, entry_z)
+    // x2 proven color formats (RGBA16F, BGRA8Unorm) = 8708 canonical
+    // pipelines, Depth32Float_Stencil8, 1 sample, triangle, no blend.
+    // Variant set stated exactly; no invented formats. Exact runtime
+    // descriptors (blend/vertex/attachment state at draw) are not
+    // enumerable pre-draw: runtime archive misses are logged as
+    // [peak-coverage] failures with identity (dm_peak_pso_miss_note).
     {
         g_pso_quiet = 1;   // canonical failures: counted, first 8 reasons logged
         NSMutableDictionary *fnz = [NSMutableDictionary dictionary];
         __block _Atomic NSUInteger next = 0;
-        NSUInteger jobs = pairs.count * 2;
+        NSUInteger jobs = pairs.count * 4;
         dispatch_group_t g = dispatch_group_create();
         for (int w = 0; w < workers; w++)
             dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -378,10 +407,13 @@ static void dm_bake_run(void) {
                     if (i >= jobs) break;
                     prepare_foreground_wait();
                     @autoreleasepool {
-                        NSArray<NSString *> *pair = pairs[i / 2];
-                        int depth_z = (int)(i % 2);
-                        NSString *item = [NSString stringWithFormat:@"P:%@:%@:%d",
-                                          pair[0], pair[1], depth_z];
+                        NSArray<NSString *> *pair = pairs[i / 4];
+                        int variant = (int)(i % 4);
+                        int depth_z = variant / 2;
+                        int bgra8 = variant % 2;
+                        NSString *item = [NSString stringWithFormat:@"P:%@:%@:%d:%s",
+                                          pair[0], pair[1], depth_z,
+                                          bgra8 ? "BGRA8" : "RGBA16F"];
                         int recorded = dm_bake_checkpointed(ctxp, item);
                         if (recorded) { dm_bake_finish(ctxp, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
                         // Stage-validate both members: a fragment-less or
@@ -411,7 +443,7 @@ static void dm_bake_run(void) {
                         pthread_mutex_unlock(&keep_mu);
                         pso_key k; memset(&k, 0, sizeof k);
                         k.topology = MTLPrimitiveTopologyClassTriangle;
-                        k.cfmt[0] = MTLPixelFormatRGBA16Float;
+                        k.cfmt[0] = bgra8 ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float;
                         k.dfmt = k.sfmt = MTLPixelFormatDepth32Float_Stencil8;
                         k.samples = 1; k.chmask = 0xf;
                         // Through pso_build, the same path a real draw
@@ -424,13 +456,10 @@ static void dm_bake_run(void) {
                         NSError *e = nil;
                         id<MTLRenderPipelineState> ps = nil;
                         if (!depth_z) {
+                            // Explicit format variant (no silent fallback:
+                            // each variant counted built/failed on its own).
                             ps = pso_build(&k, vs, fs, nil, 0,
                                            vs->specialized || fs->specialized, &e);
-                            if (!ps) {   // 2D titles draw to BGRA8, not RGBA16F
-                                k.cfmt[0] = MTLPixelFormatBGRA8Unorm;
-                                ps = pso_build(&k, vs, fs, nil, 0,
-                                               vs->specialized || fs->specialized, &e);
-                            }
                         } else {
                             MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
                             if (d && (!d.vertexFunction || !d.fragmentFunction)) {
@@ -481,6 +510,7 @@ static void dm_bake_run(void) {
     // Progress/RAM/checkpoint inside dm_texcache.inc; failures are
     // counted with reasons and never block the guest forever.
     dm_texcache_build_and_warm();
+    nvn_cache_flush();   // archive persisted proof before coverage verdict
 
     // ---- [peak-coverage] whole-game verifier (Hamza order 2026-12-28) ----
     // Runs inside the frontend gate: gameplay/boot is held until this
@@ -514,15 +544,24 @@ static void dm_bake_run(void) {
              (unsigned long)keys.count, atomic_load(&ctxp->sh_ok) + atomic_load(&ctxp->sh_skip),
              atomic_load(&ctxp->sh_fail), atomic_load(&ctxp->invalid),
              atomic_load(&ctxp->sh_fail) ? "incomplete" : "built");
-        MLOG("[peak-coverage] category=pairs_canonical total=4354 pairs=2177x2 built=%u failed=%u skipped_invalid=%u status=%s reason=canonical-descriptors-only-exact-runtime-PSOs-not-enumerable-before-draw",
+        MLOG("[peak-coverage] category=pipelines_canonical total=8708 pairs=2177 variants=x2depth(entry,entry_z)x2color(RGBA16F,BGRA8) depth_format=Depth32Float_Stencil8 samples=1 topology=triangle blend=none built=%u failed=%u skipped_invalid=%u status=%s reason=canonical-descriptors-only-exact-runtime-PSOs-not-enumerable-before-draw",
              atomic_load(&ctxp->can_ok) + atomic_load(&ctxp->can_skip),
              atomic_load(&ctxp->can_fail), atomic_load(&ctxp->invalid),
              atomic_load(&ctxp->can_fail) ? "incomplete" : "built-canonical");
-        MLOG("[peak-coverage] category=compute total=56 enumerated=%u built=%u failed=%u checkpoint_skipped=%u status=%s",
+        { nvn_cache_status acs; nvn_cache_snapshot(&acs);
+          MLOG("[peak-coverage] category=pipelines_archive archive_hits=%llu archive_misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d disabled=%d status=%s checkpoint_ok_only_if_persisted=1 missing_list=Documents/dm_bake_checkpoint.tsv",
+               (unsigned long long)acs.hits, (unsigned long long)acs.misses,
+               (unsigned long long)acs.bypassed, (unsigned long long)acs.added,
+               (unsigned long long)acs.saved, acs.write_failed, acs.disabled,
+               (!acs.disabled && !acs.write_failed && acs.saved >= acs.added)
+                   ? "persisted" : "incomplete-not-persisted");
+          MLOG("[peak-coverage] category=pipelines_runtime runtime_miss_logging=armed runtime_misses=%llu status=non-claim-exact-runtime-descriptors-not-enumerable-pre-draw any-gameplay-archive-miss-logged-as-coverage-failure-with-identity",
+               (unsigned long long)atomic_load(&g_runtime_pso_miss)); }
+        MLOG("[peak-coverage] category=pipelines_compute total=56 enumerated=%u built=%u failed=%u checkpoint_skipped=%u status=%s",
              census[5], atomic_load(&ctxp->compute_ok) + atomic_load(&ctxp->compute_skip),
              atomic_load(&ctxp->compute_fail), atomic_load(&ctxp->compute_skip),
              atomic_load(&ctxp->compute_fail) ? "incomplete" : "built");
-        MLOG("[peak-coverage] category=warm_seed total=229 enumerated=%u done=%u failed=%u skipped=%u status=%s reason=recorded-exact-descriptors-archive",
+        MLOG("[peak-coverage] category=pipelines_warm_seed total=229 enumerated=%u done=%u failed=%u skipped=%u status=%s reason=recorded-exact-descriptors-archive",
              warm_seed_total, warm_seed_done, warm_seed_failed, warm_seed_skipped,
              warm_seed_failed ? "incomplete" : "built");
         MLOG("[peak-coverage] category=textures total=4211 in_bundles=4158 built=%llu failed=%llu skipped=%llu "
@@ -612,6 +651,8 @@ static void dm_bake_run(void) {
              "next launch skip is honest", cs.saved, cs.added);
     }
     dm_bake_ram("after", 0);
+    atomic_store(&g_bake_gate_done, 1);   // gameplay archive misses now log as coverage failures
+    MLOG("[peak-coverage] runtime pipeline miss logging armed: any gameplay archive miss logs [peak-coverage] failure with vs/fs/formats/depth, counted in [peak-watch]");
 }
 
 // Frontend gate poll for front_ios.m: returns the NVN_PREP_* state.
@@ -732,6 +773,8 @@ static void dm_peak_watch_stat(unsigned long long frame) {
              "root_other=%lluMB pool_nonresident=%lluMB pools=%d/%d dead_pools=%lluMB "
              "drawables_est=%lluMB/%u shader_cache=%lu pso=%u pso_fail=%u archive_added=%llu "
              "deferred=%llu/%lluMB ghost_n=%u residual=%lldMB watch_dropped=%llu "
+             "archive_hits=%llu archive_misses=%llu archive_bypassed=%llu archive_saved=%llu "
+             "runtime_pso_miss=%llu runtime_pso_miss_logged=%llu "
              "texcache manifest=%llu rows=%llu bundles=%llu build done=%llu/%llu built=%llu "
              "dup=%llu skip_unknown=%llu skip_nosource=%llu failed=%llu resume=%llu "
              "warm=%llu/%llu cap=%lluMB resident=%lluMB/%llu registered=%llu "
@@ -755,6 +798,10 @@ static void dm_peak_watch_stat(unsigned long long frame) {
              (unsigned long long)deferred_n, (unsigned long long)(deferred_bytes >> 20),
              ghost_n, (long long)(residual >> 20),
              (unsigned long long)g_watch_dropped,
+             (unsigned long long)cs.hits, (unsigned long long)cs.misses,
+             (unsigned long long)cs.bypassed, (unsigned long long)cs.saved,
+             (unsigned long long)atomic_load(&g_runtime_pso_miss),
+             (unsigned long long)atomic_load(&g_runtime_pso_miss_logged),
              (unsigned long long)tc.manifest_present,
              (unsigned long long)tc.manifest_rows,
              (unsigned long long)tc.manifest_bundles,
