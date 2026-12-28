@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include "nvn_pipeline_cache.h"
 #include "dmsh_chain.h"
 #include "game_profile.h"
@@ -23,7 +24,7 @@
 // functions bypass on pre-iOS18, a cache failure never changes a descriptor.
 #define PCLOG(...) do { fprintf(stderr, "[pipeline-cache] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 // Bump only when descriptor generation or utility shader semantics change.
-#define CACHE_ABI "nvn-ios17-pso-10"   // pso-10: 8-shard archive, exact flush-failure log (test3)
+#define CACHE_ABI "nvn-ios17-pso-11"   // pso-11: stage-guarded, round-robin shards (test4: name-hash put all main0 pipelines in 2 shards, serialize poisoned)
 #define CACHE_SHARDS 8
 #define CACHE_MAX_BYTES (256ull << 20)        // per shard
 #define CACHE_RESERVE_BYTES (128ull << 20)    // free-space floor, not cap+reserve
@@ -73,6 +74,13 @@ static int shard_for(NSString *a, NSString *b) {
         h ^= 0xff; h *= 1099511628211ull;
     }
     return (int)(h % CACHE_SHARDS);
+}
+static _Atomic unsigned shard_rr;
+static int shard_next(void) { return (int)(atomic_fetch_add(&shard_rr, 1) % CACHE_SHARDS); }
+static NSArray *all_archives_locked(void) {
+    NSMutableArray *a = [NSMutableArray array];
+    for (int i = 0; i < CACHE_SHARDS; i++) if (shards[i].archive) [a addObject:shards[i].archive];
+    return a;
 }
 static NSString *shard_file(int i) {
     return [cache_dir stringByAppendingPathComponent:
@@ -165,9 +173,9 @@ id<MTLRenderPipelineState> nvn_cached_render(id<MTLDevice> device, MTLRenderPipe
 }
 id<MTLRenderPipelineState> nvn_cached_render_specialized(id<MTLDevice> device, MTLRenderPipelineDescriptor *desc, int specialized, NSError **error) {
     pthread_mutex_lock(&cache_mu); cache_init(device);
-    int shard = shard_for(desc.vertexFunction.name, desc.fragmentFunction.name);
+    int shard = shard_next(); (void)shard_for;
     id<MTLBinaryArchive> archive = shards[shard].archive;
-    BOOL eligible = archive && desc.vertexFunction && desc.fragmentFunction && can_archive(desc.vertexFunction) && can_archive(desc.fragmentFunction);
+    BOOL eligible = archive && desc.vertexFunction && desc.fragmentFunction && desc.vertexFunction.functionType == MTLFunctionTypeVertex && desc.fragmentFunction.functionType == MTLFunctionTypeFragment && can_archive(desc.vertexFunction) && can_archive(desc.fragmentFunction);
     if (archive && (!desc.vertexFunction || !desc.fragmentFunction) && fragmentless_logged < 4) {
         fragmentless_logged++;
         PCLOG("fragment/vertex-less render descriptor not archived (depth-only/TF): vertex=%d fragment=%d rasterization=%d", !!desc.vertexFunction, !!desc.fragmentFunction, (int)desc.rasterizationEnabled);
@@ -179,7 +187,7 @@ id<MTLRenderPipelineState> nvn_cached_render_specialized(id<MTLDevice> device, M
     MTLRenderPipelineDescriptor *d = eligible ? [desc copy] : nil;
     id<MTLRenderPipelineState> result = nil;
     if (eligible) {
-        d.binaryArchives = @[archive]; NSError *miss = nil;
+        d.binaryArchives = all_archives_locked(); NSError *miss = nil;
         result = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&miss];
         if (result) stats.hits++; else stats.misses++;
     } else stats.bypassed++;
@@ -207,13 +215,13 @@ id<MTLRenderPipelineState> nvn_cached_render_specialized(id<MTLDevice> device, M
 }
 id<MTLComputePipelineState> nvn_cached_compute(id<MTLDevice> device, id<MTLFunction> function, NSError **error) {
     pthread_mutex_lock(&cache_mu); cache_init(device);
-    int shard = shard_for(function.name, @"compute");
+    int shard = shard_next();
     id<MTLBinaryArchive> archive = shards[shard].archive;
-    BOOL eligible = archive && can_archive(function);
+    BOOL eligible = archive && function.functionType == MTLFunctionTypeKernel && can_archive(function);
     MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new]; d.computeFunction = function;
     id<MTLComputePipelineState> result = nil;
     if (eligible) {
-        d.binaryArchives = @[archive]; NSError *miss = nil;
+        d.binaryArchives = all_archives_locked(); NSError *miss = nil;
         result = [device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&miss];
         if (result) stats.hits++; else stats.misses++;
     } else stats.bypassed++;

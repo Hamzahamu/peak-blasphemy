@@ -881,40 +881,14 @@ static void dm_peak_watch_stat(unsigned long long frame) {
 #endif
             if (fp > peak_fp) peak_fp = fp;
             if (!min_avail || avail_mb < min_avail) min_avail = avail_mb;
-            // VM region walk every 1800 frames (proxy buckets by pager/
-            // protection; resident pages, may exceed footprint via shared
-            // file cache -- labelled proxy, never faked as charged truth).
-            if (!vm_disabled && frame % 1800 == 0) {
-                uint64_t w0 = bp_now();
-                uint64_t a = 0, f = 0, c = 0, o = 0;
-                vm_address_t addr = 0;
-                for (;;) {
-                    vm_size_t len = 0;
-                    vm_region_submap_info_data_64_t info;
-                    natural_t depth = 0;
-                    mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
-                    kern_return_t kr;
-                    for (;;) {
-                        kr = vm_region_recurse_64(mach_task_self(), &addr, &len,
-                                                  &depth, (vm_region_recurse_info_t)&info, &cnt);
-                        if (kr != KERN_SUCCESS || !info.is_submap) break;
-                        depth++; cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
-                    }
-                    if (kr != KERN_SUCCESS || !len) break;
-                    uint64_t resident = (uint64_t)info.pages_resident * (uint64_t)getpagesize();
-                    if (info.external_pager) f += resident;
-                    else if (info.protection & VM_PROT_EXECUTE) c += resident;
-                    else if (info.protection & VM_PROT_WRITE) a += resident;
-                    else o += resident;
-                    addr += len;
-                }
-                vm_anon = a; vm_file = f; vm_code = c; vm_other = o;
-                vm_walk_ms = (bp_now() - w0) / 1000000;
-                vm_stale = 0;
-                if (vm_walk_ms > 20) { vm_disabled = 1; }
-            } else vm_stale++;
+            // VM region walk REMOVED (test4 regression, proven): first walk
+            // ran at frame 1800, peak-ram seq6 never printed, guest frames
+            // stopped while audio/input continued, black screen at 59 FPS.
+            // The submap recurse loop could spin forever on the render
+            // thread. Watcher is observe-only cheap counters now: no VM
+            // walk, no malloc zone statistics (zone locks) on this thread.
+            vm_disabled = 1; vm_stale++;
             malloc_statistics_t mst; memset(&mst, 0, sizeof mst);
-            malloc_zone_statistics(NULL, &mst);
             uint64_t c1_banks = (uint64_t)(g_c1_banks ? g_c1_banks.count : 0) * (4ull << 20);
             uint64_t buf_named = staging + arenas + c1_banks + pool_res;
             int64_t buf_other = (int64_t)root_buf - (int64_t)buf_named;
