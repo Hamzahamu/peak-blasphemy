@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 16
+OVERLAY_VERSION = 17
 
 
 def say(message):
@@ -325,7 +325,7 @@ def classic_engine(cache):
             replace(legacy_renderer,
                     '                pk->spare = old; pk->spare_fence = g_fence + 1;',
                     '                if (dm_texcache_spare_keep(old)) { pk->spare = old; pk->spare_fence = g_fence + 1; }'
-                    ' else { defer_obj_release(old); pk->spare = nil; pk->spare_fence = 0; }   // spare cap (audit §6 #3)')
+                    ' else { defer_obj_release(old); pk->spare = nil; pk->spare_fence = 0; }   /* spare cap audit 6-3; no trailing line comment: original line continues */')
             replace(legacy_renderer,
                     '        size_t want = UP_SLOT_BLOCK; while (want < need) want <<= 1;',
                     '        size_t want = UP_SLOT_BLOCK; while (want < need && want < (16u << 20)) want <<= 1;   // staging slot cap 16 MiB (audit §6 #4); larger uploads use retired overflow blocks')
