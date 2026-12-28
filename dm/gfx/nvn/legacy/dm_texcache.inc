@@ -96,6 +96,15 @@ typedef struct {
     uint64_t evictions, evict_bytes, reloads, reload_max_ms, reload_stall8;
     uint64_t registered_n, resident_n, resident_bytes, cap_bytes;
     uint64_t spare_trimmed, spare_trim_bytes, staging_trimmed, staging_trim_bytes;
+    // Registration attempts + miss-reason buckets (test3: registered=0 with
+    // hits=misses=fallbacks=0 proved every exit was uncounted). Buckets +
+    // hits + already must sum to attempts; the watcher prints the sum check.
+    uint64_t att_ordinary, att_packaged, att_shared, att_have;
+    uint64_t r_no_mem, r_target, r_format, r_flags, r_cpu_written;
+    uint64_t r_size_not_candidate, r_hash_no_match, r_wh_mismatch;
+    uint64_t r_padded_source, r_already, r_disabled;
+    uint64_t evict_skipped_gpu_written, evict_skipped_dirty, evict_skipped_holder;
+    uint64_t periodic_enforces, periodic_evict_bytes;
 } dm_texcache_stats;
 static dm_texcache_stats g_tc_stats;
 static pthread_mutex_t g_tc_mu = PTHREAD_MUTEX_INITIALIZER;   // registry + stats
@@ -858,6 +867,7 @@ static void dm_texcache_build_and_warm(void) {
 }
 
 // ---- resident registry + capped LRU (cache-proven textures only) ----
+static int dm_tc_guest_hash_matches(const tex_t *, const char *);
 typedef struct {
     uint64_t serial;
     alias_key ak;
@@ -865,6 +875,8 @@ typedef struct {
     id<MTLTexture> mt;          // strong while resident, nil when evicted
     uint64_t bytes, last_frame, source_size;
     int w, h, format, mips, resident;
+    int packaged;               // holder is NvPkg; evict re-verifies guest hash
+    tex_t tex;                  // snapshot for evict-time deswizzle re-verify
 } dm_tc_entry;
 static dm_tc_entry *g_tc_entries;
 static uint32_t g_tc_nentries, g_tc_entries_cap;
@@ -938,6 +950,55 @@ static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char
         }
         if (!victim) break;
         id<MTLTexture> mt = victim->mt;
+        // Never evict GPU-written content (drawn/cleared/copied into): the
+        // disk cache holds the asset bytes, not the GPU result. Mark the
+        // entry non-evictable by ageing it to now and try the next victim;
+        // bounded by the entry count because last_frame only moves forward.
+        if (gpu_tex_written(victim->serial)) {
+            g_tc_stats.evict_skipped_gpu_written++;
+            victim->last_frame = frame;
+            continue;
+        }
+        if (victim->packaged) {
+            // Packaged/CPU-written: guest storage is ground truth and may
+            // have changed since registration. Re-verify the guest hash
+            // before dropping the Metal copy; on mismatch unregister
+            // without evicting (content stays exactly as today).
+            pthread_mutex_lock(&g_smu);
+            id holder = hm_get_id(&g_by_serial, &victim->serial);
+            int holder_ok = [holder isKindOfClass:[NvPkg class]] &&
+                            ((NvPkg *)holder)->tex == mt && !((NvPkg *)holder)->spare;
+            pthread_mutex_unlock(&g_smu);
+            if (!holder_ok) {
+                g_tc_stats.evict_skipped_holder++;
+                victim->last_frame = frame;
+                continue;
+            }
+            if (!dm_tc_guest_hash_matches(&victim->tex, victim->sha)) {
+                g_tc_stats.evict_skipped_dirty++;
+                // Dirty: no longer cache-proven. Drop the registry entry
+                // (swap-remove) and keep the texture resident untouched.
+                uint32_t vi = (uint32_t)(victim - g_tc_entries);
+                g_tc_entries[vi].mt = nil;
+                g_tc_entries[vi] = g_tc_entries[--g_tc_nentries];
+                dm_tc_recount_locked();
+                continue;
+            }
+            // Drop the NvPkg holder so the next resolve re-uploads from
+            // the hash-verified guest bytes through the packaged branch.
+            pthread_mutex_lock(&g_smu);
+            void *old = nvn_hm_del(&g_by_serial, &victim->serial);
+            if (old) CFRelease(old);
+            g_ser_gen++;
+            pthread_mutex_unlock(&g_smu);
+            defer_obj_release(mt);
+            victim->mt = nil;
+            victim->resident = 0;
+            g_tc_stats.evictions++;
+            g_tc_stats.evict_bytes += victim->bytes;
+            dm_tc_recount_locked();
+            continue;
+        }
         pthread_mutex_lock(&g_smu);
         if (hm_get_id(&g_alias, &victim->ak) == mt) {
             void *old = nvn_hm_del(&g_alias, &victim->ak);
@@ -1057,35 +1118,12 @@ static int dm_tc_upload_linear(const tex_t *t, id<MTLTexture> mt,
     (void)t;
     return cb.error == nil;
 }
-// Ordinary-texture creation hook (tex_mtl_): prove cache backing by
-// deswizzling the guest bytes and hashing them against the manifest,
-// then run today's initial-content path unchanged. Returns 1 when the
-// texture content is handled (initial upload or cache upload), 0 when
-// the caller must zero-fill exactly as today.
-static int dm_texcache_initial(const tex_t *t, id<MTLTexture> mt) {
-    if (!dm_texcache_enabled() || !t->mem || !t->pool || t->has_layout ||
-        t->d.samples > 1 || t->d.target != 1 || fmt_compressed(t->d.format) ||
-        fmt_depth(t->d.format) ||
-        (t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE |
-                       NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
-                       NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_DISPLAY |
-                       NVN_TEXTURE_FLAGS_VIDEO_DECODE)) ||
-        tex_cpu_written(t->serial)) {
-        return legacy_initial_content(t, mt);
-    }
-    pthread_mutex_lock(&g_tc_mu);
-    int have_manifest = dm_tc_parse_manifest();
-    pthread_mutex_unlock(&g_tc_mu);
-    if (!have_manifest) return legacy_initial_content(t, mt);
+// Deswizzle guest bytes and compare SHA-256 to a manifest sha. Used at
+// registration and again at evict time for packaged/CPU-written textures.
+static int dm_tc_guest_hash_matches(const tex_t *t, const char *sha) {
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     int levels = t->d.levels ? t->d.levels : 1;
-    if (!bpb || bw != 1 || bh != 1) return legacy_initial_content(t, mt);
-    uint64_t linear = dm_tc_linear_size((int)t->d.width, (int)t->d.height, levels, bpb);
-    pthread_mutex_lock(&g_tc_mu);
-    int candidate = [g_tc_sizes containsObject:@(linear)];
-    pthread_mutex_unlock(&g_tc_mu);
-    if (!candidate) return legacy_initial_content(t, mt);
-    // Deswizzle + hash the guest bytes (candidate sizes only).
+    if (!bpb || bw != 1 || bh != 1 || !t->mem) return 0;
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
     int ok = 1;
     for (int l = 0; ok && l < levels; l++) {
@@ -1096,7 +1134,94 @@ static int dm_texcache_initial(const tex_t *t, id<MTLTexture> mt) {
         else CC_SHA256_Update(&ctx, buf, (CC_LONG)(pitch * h));
         free(buf);
     }
-    if (!ok) return legacy_initial_content(t, mt);
+    if (!ok) return 0;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[65];
+    for (unsigned i = 0; i < sizeof digest; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    hex[64] = 0;
+    return !strcmp(hex, sha);
+}
+static void dm_tc_count_miss(uint64_t *bucket) {
+    pthread_mutex_lock(&g_tc_mu);
+    (*bucket)++; g_tc_stats.misses++; g_tc_stats.fallbacks++;
+    pthread_mutex_unlock(&g_tc_mu);
+}
+// Attempt-once set for have/shared resolves (hashing on every resolve would
+// tax the draw path). Packaged/ordinary creation attempts are once per
+// creation by construction and are not gated by this set.
+static NSMutableSet<NSNumber *> *g_tc_attempted;
+static int dm_tc_attempt_once(uint64_t serial) {
+    pthread_mutex_lock(&g_tc_mu);
+    if (!g_tc_attempted) g_tc_attempted = [NSMutableSet set];
+    if ([g_tc_attempted containsObject:@(serial)]) {
+        pthread_mutex_unlock(&g_tc_mu);
+        return 0;
+    }
+    if (g_tc_attempted.count > 16384) [g_tc_attempted removeAllObjects];
+    [g_tc_attempted addObject:@(serial)];
+    pthread_mutex_unlock(&g_tc_mu);
+    return 1;
+}
+// Register a texture as cache-proven evictable, from any tex_mtl_ branch.
+// Proof is identical everywhere: deswizzled guest bytes hash to a manifest
+// row, w/h/mips/dimension/image-count match, exact-linear source (padded
+// rows excluded: reload upload assumes tight rows), cache file on disk.
+// branch: 0 ordinary, 1 packaged, 2 shared/alias, 3 have/serial.
+// Returns 1 when registered (or already registered for this mt).
+static int dm_texcache_try_register(const tex_t *t, id<MTLTexture> mt, int branch) {
+    pthread_mutex_lock(&g_tc_mu);
+    if (branch == 0) g_tc_stats.att_ordinary++;
+    else if (branch == 1) g_tc_stats.att_packaged++;
+    else if (branch == 2) g_tc_stats.att_shared++;
+    else g_tc_stats.att_have++;
+    int already = dm_tc_find_mt_locked(mt) != NULL;
+    if (already) g_tc_stats.r_already++;
+    pthread_mutex_unlock(&g_tc_mu);
+    if (already) return 1;
+    if (!dm_texcache_enabled()) { dm_tc_count_miss(&g_tc_stats.r_disabled); return 0; }
+    if (!t->mem || !t->pool) { dm_tc_count_miss(&g_tc_stats.r_no_mem); return 0; }
+    if (t->d.target != 1) { dm_tc_count_miss(&g_tc_stats.r_target); return 0; }
+    if (t->d.samples > 1 || fmt_compressed(t->d.format) || fmt_depth(t->d.format)) {
+        dm_tc_count_miss(&g_tc_stats.r_format); return 0;
+    }
+    if (t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE |
+                      NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
+                      NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_DISPLAY |
+                      NVN_TEXTURE_FLAGS_VIDEO_DECODE)) {
+        dm_tc_count_miss(&g_tc_stats.r_flags); return 0;
+    }
+    // Ordinary branch keeps the old cpu-written exclusion (packaged branch
+    // is where CPU-written textures legitimately register, with evict-time
+    // guest re-verify). has_layout textures only reach here packaged.
+    if (branch == 0 && (t->has_layout || tex_cpu_written(t->serial))) {
+        dm_tc_count_miss(&g_tc_stats.r_cpu_written); return 0;
+    }
+    pthread_mutex_lock(&g_tc_mu);
+    int have_manifest = dm_tc_parse_manifest();
+    pthread_mutex_unlock(&g_tc_mu);
+    if (!have_manifest) { dm_tc_count_miss(&g_tc_stats.r_disabled); return 0; }
+    int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    int levels = t->d.levels ? t->d.levels : 1;
+    if (!bpb || bw != 1 || bh != 1) { dm_tc_count_miss(&g_tc_stats.r_format); return 0; }
+    uint64_t linear = dm_tc_linear_size((int)t->d.width, (int)t->d.height, levels, bpb);
+    pthread_mutex_lock(&g_tc_mu);
+    int candidate = [g_tc_sizes containsObject:@(linear)];
+    pthread_mutex_unlock(&g_tc_mu);
+    if (!candidate) { dm_tc_count_miss(&g_tc_stats.r_size_not_candidate); return 0; }
+    // Hash guest bytes (candidate sizes only, attempt-once per serial on
+    // the resolve branches).
+    CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
+    int ok = 1;
+    for (int l = 0; ok && l < levels; l++) {
+        uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u);
+        size_t pitch = (size_t)w * (size_t)bpb;
+        uint8_t *buf = malloc(pitch * h);
+        if (!buf || nvn_deswizzle(&t->d, (unsigned)l, 0, t->mem, buf, pitch)) ok = 0;
+        else CC_SHA256_Update(&ctx, buf, (CC_LONG)(pitch * h));
+        free(buf);
+    }
+    if (!ok) { dm_tc_count_miss(&g_tc_stats.r_hash_no_match); return 0; }
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
     char hex[65];
@@ -1105,36 +1230,40 @@ static int dm_texcache_initial(const tex_t *t, id<MTLTexture> mt) {
     pthread_mutex_lock(&g_tc_mu);
     NSNumber *idx = g_tc_by_sha[@(hex)];
     dm_tc_row row; memset(&row, 0, sizeof row);
-    int match = idx && (row = g_tc_rows[idx.unsignedIntValue], 1) &&
-                row.w == (int)t->d.width && row.h == (int)t->d.height &&
-                row.mips == levels && row.dimension == 2 /* Unity Tex2D */ && row.image_count == 1 &&
-                dm_tc_unity_bpp(row.format) == bpb &&
-                (uint64_t)row.source_size == linear && !row.unknown_whf;
+    int have_row = idx && (row = g_tc_rows[idx.unsignedIntValue], 1);
     pthread_mutex_unlock(&g_tc_mu);
-    if (!match) {
-        pthread_mutex_lock(&g_tc_mu); g_tc_stats.misses++; g_tc_stats.fallbacks++;
-        pthread_mutex_unlock(&g_tc_mu);
-        return legacy_initial_content(t, mt);
+    if (!have_row) { dm_tc_count_miss(&g_tc_stats.r_hash_no_match); return 0; }
+    if ((uint64_t)row.source_size != linear) {
+        dm_tc_count_miss(&g_tc_stats.r_padded_source); return 0;
+    }
+    if (!(row.w == (int)t->d.width && row.h == (int)t->d.height &&
+          row.mips == levels && row.dimension == 2 && row.image_count == 1 &&
+          dm_tc_unity_bpp(row.format) == bpb && !row.unknown_whf)) {
+        dm_tc_count_miss(&g_tc_stats.r_wh_mismatch); return 0;
     }
     NSString *dir = dm_tc_cache_dir();
     struct stat cst;
     if (!dir || stat(dm_tc_cache_path(dir, hex).fileSystemRepresentation, &cst)) {
-        pthread_mutex_lock(&g_tc_mu); g_tc_stats.cache_missing++; g_tc_stats.fallbacks++;
+        pthread_mutex_lock(&g_tc_mu);
+        g_tc_stats.cache_missing++; g_tc_stats.misses++; g_tc_stats.fallbacks++;
         pthread_mutex_unlock(&g_tc_mu);
-        return legacy_initial_content(t, mt);
+        return 0;
     }
-    // Proven cache-backed: register, then today's upload (identical bytes).
     alias_key ak; memset(&ak, 0, sizeof ak);
     ak.pool = (uint64_t)(uintptr_t)t->pool; ak.off = t->off; ak.d = t->d;
     nvn2_rgba8_alias(&ak);
     pthread_mutex_lock(&g_tc_mu);
+    if (dm_tc_find_mt_locked(mt)) {   // raced registration
+        g_tc_stats.r_already++;
+        pthread_mutex_unlock(&g_tc_mu);
+        return 1;
+    }
     if (g_tc_nentries == g_tc_entries_cap) {
         g_tc_entries_cap = g_tc_entries_cap ? g_tc_entries_cap * 2 : 256;
         g_tc_entries = realloc(g_tc_entries, g_tc_entries_cap * sizeof *g_tc_entries);
     }
-    dm_tc_entry *e = NULL;
     if (g_tc_entries) {
-        e = &g_tc_entries[g_tc_nentries++];
+        dm_tc_entry *e = &g_tc_entries[g_tc_nentries++];
         memset(e, 0, sizeof *e);
         e->serial = t->serial; e->ak = ak;
         snprintf(e->sha, sizeof e->sha, "%s", hex);
@@ -1143,30 +1272,99 @@ static int dm_texcache_initial(const tex_t *t, id<MTLTexture> mt) {
         e->source_size = (uint64_t)row.source_size;
         e->w = row.w; e->h = row.h; e->format = row.format; e->mips = row.mips;
         e->resident = 1;
+        e->packaged = branch == 1;
+        e->tex = *t;
     }
     g_tc_stats.hits++;
     dm_tc_recount_locked();
     pthread_mutex_unlock(&g_tc_mu);
-    int handled = legacy_initial_content(t, mt);
-    if (!handled) {   // guest bytes proven but not published: load from cache
-        const char *reason = NULL;
-        uint8_t *raw = dm_tc_cache_read(dir, hex, linear, 1, &reason);
-        if (raw && dm_tc_upload_linear(t, mt, raw, &row)) {
-            handled = 1;
-            pthread_mutex_lock(&g_tc_mu); g_tc_stats.reloads++; pthread_mutex_unlock(&g_tc_mu);
-            MLOG("[texcache] initial load from cache ser=%llu %dx%d (guest initial content not published)",
-                 (unsigned long long)t->serial, row.w, row.h);
-        } else {
-            pthread_mutex_lock(&g_tc_mu);
-            g_tc_stats.fallbacks++;
-            if (reason && !strcmp(reason, "cache-hash-mismatch")) g_tc_stats.hash_mismatch++;
-            pthread_mutex_unlock(&g_tc_mu);
-        }
-        free(raw);
+    return 1;
+}
+// Branch hooks wired by the overlay in tex_mtl_ (test3 fix: registration
+// was ordinary-branch-only and every early exit was uncounted).
+static void dm_texcache_register_packaged(const tex_t *t, id<MTLTexture> mt) {
+    if (dm_texcache_try_register(t, mt, 1)) {
+        pthread_mutex_lock(&g_tc_mu);
+        dm_tc_enforce_locked(dm_texcache_cap(), mt, "cap-packaged");
+        pthread_mutex_unlock(&g_tc_mu);
     }
+}
+static void dm_texcache_register_resolved(const tex_t *t, id holder, int branch) {
+    if (![holder conformsToProtocol:@protocol(MTLTexture)]) return;
+    id<MTLTexture> mt = (id<MTLTexture>)holder;
+    dm_texcache_touch(mt);   // LRU touch on every resolve
+    if (!dm_tc_attempt_once(t->serial)) return;   // hash attempt once per serial
+    if (dm_texcache_try_register(t, mt, branch)) {
+        pthread_mutex_lock(&g_tc_mu);
+        dm_tc_enforce_locked(dm_texcache_cap(), mt, "cap-resolved");
+        pthread_mutex_unlock(&g_tc_mu);
+    }
+}
+// Periodic cap enforcement (every 300-frame stat): same-frame bursts and
+// branch registrations can exceed cap between creations; this closes the
+// hole audit §1 named. Observe-then-evict only registered proven textures.
+static void dm_texcache_periodic(void) {
+    if (!dm_texcache_enabled() || !g_tc_nentries) return;
     pthread_mutex_lock(&g_tc_mu);
-    dm_tc_enforce_locked(dm_texcache_cap(), mt, "cap");
+    dm_tc_recount_locked();
+    uint64_t before = g_tc_stats.resident_bytes;
+    if (before > dm_texcache_cap()) {
+        dm_tc_enforce_locked(dm_texcache_cap(), nil, "periodic");
+        g_tc_stats.periodic_enforces++;
+        g_tc_stats.periodic_evict_bytes += before - g_tc_stats.resident_bytes;
+        MLOG("[texcache] periodic enforce resident %lluMB -> %lluMB cap=%lluMB evictions=%llu",
+             (unsigned long long)(before >> 20),
+             (unsigned long long)(g_tc_stats.resident_bytes >> 20),
+             (unsigned long long)(dm_texcache_cap() >> 20),
+             (unsigned long long)g_tc_stats.evictions);
+    }
     pthread_mutex_unlock(&g_tc_mu);
+}
+// Ordinary-texture creation hook (tex_mtl_): prove cache backing by
+// deswizzling the guest bytes and hashing them against the manifest,
+// then run today's initial-content path unchanged. Returns 1 when the
+// texture content is handled (initial upload or cache upload), 0 when
+// the caller must zero-fill exactly as today.
+static int dm_texcache_initial(const tex_t *t, id<MTLTexture> mt) {
+    // Registration attempt first (counted, miss-reason bucketed), then
+    // today's initial-content path unchanged either way.
+    int registered = dm_texcache_try_register(t, mt, 0);
+    int handled = legacy_initial_content(t, mt);
+    if (!handled && registered) {
+        // Guest bytes proven cache-backed but not published: load from disk.
+        dm_tc_entry entry; int have = 0;
+        pthread_mutex_lock(&g_tc_mu);
+        dm_tc_entry *e = dm_tc_find_mt_locked(mt);
+        if (e) { entry = *e; have = 1; }
+        pthread_mutex_unlock(&g_tc_mu);
+        if (have) {
+            dm_tc_row row; memset(&row, 0, sizeof row);
+            row.w = entry.w; row.h = entry.h; row.format = entry.format;
+            row.mips = entry.mips; row.source_size = (int64_t)entry.source_size;
+            snprintf(row.sha, sizeof row.sha, "%s", entry.sha);
+            NSString *dir = dm_tc_cache_dir();
+            const char *reason = NULL;
+            uint8_t *raw = dir ? dm_tc_cache_read(dir, entry.sha,
+                                                  entry.source_size, 1, &reason) : NULL;
+            if (raw && dm_tc_upload_linear(t, mt, raw, &row)) {
+                handled = 1;
+                pthread_mutex_lock(&g_tc_mu); g_tc_stats.reloads++; pthread_mutex_unlock(&g_tc_mu);
+                MLOG("[texcache] initial load from cache ser=%llu %dx%d (guest initial content not published)",
+                     (unsigned long long)t->serial, row.w, row.h);
+            } else {
+                pthread_mutex_lock(&g_tc_mu);
+                g_tc_stats.fallbacks++;
+                if (reason && !strcmp(reason, "cache-hash-mismatch")) g_tc_stats.hash_mismatch++;
+                pthread_mutex_unlock(&g_tc_mu);
+            }
+            free(raw);
+        }
+    }
+    if (registered) {
+        pthread_mutex_lock(&g_tc_mu);
+        dm_tc_enforce_locked(dm_texcache_cap(), mt, "cap");
+        pthread_mutex_unlock(&g_tc_mu);
+    }
     return handled;
 }
 // tex_mtl_ resolution hook for an evicted registered texture: reload

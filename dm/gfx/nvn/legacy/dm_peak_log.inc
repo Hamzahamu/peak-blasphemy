@@ -20,6 +20,28 @@ __attribute__((weak)) extern volatile uint64_t dm_peak_input_samples;
 __attribute__((weak)) extern volatile uint64_t dm_peak_input_presses;
 __attribute__((weak)) extern volatile uint64_t dm_peak_cam_drags;
 
+static int dm_peak_ramlog_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_PEAK_RAMLOG"); on = !(e && !strcmp(e, "0")); }
+    return on;
+}
+// Render-target tag set: textures actually used as pass attachments
+// (overlay hook at attach sites), never the usage bit (tex_desc gives
+// RenderTarget usage to almost every ordinary texture; test3 watcher
+// rt_or_swapchain=495MB swallowed asset textures). Pointer-identity set,
+// no retain: a dead pointer can only over-tag a recycled address, which
+// the [peak-ram] largest-items list makes visible. Observe only.
+static CFMutableSetRef g_pk_rt_set;
+static pthread_mutex_t g_pk_rt_mu = PTHREAD_MUTEX_INITIALIZER;
+static void dm_peak_rt_note(id<MTLTexture> mt) {
+    if (!mt || !dm_peak_ramlog_on()) return;
+    while (mt.parentTexture) mt = mt.parentTexture;
+    pthread_mutex_lock(&g_pk_rt_mu);
+    if (!g_pk_rt_set) g_pk_rt_set = CFSetCreateMutable(NULL, 0, NULL);
+    if (CFSetGetCount(g_pk_rt_set) > 8192) CFSetRemoveAllValues(g_pk_rt_set);
+    CFSetAddValue(g_pk_rt_set, (__bridge const void *)mt);
+    pthread_mutex_unlock(&g_pk_rt_mu);
+}
 static int dm_peak_log_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_PEAK_LOG"); on = !(e && !strcmp(e, "0")); }
@@ -326,6 +348,7 @@ static void dm_peak_log_stat(unsigned long long frame, unsigned long long rss_mb
          (unsigned long long)(pk_cond_draw - pk_prev_cond_draw),
          (unsigned long long)pk_cond_unknown,
          (unsigned long long)pk_prim_fails);
+    dm_texcache_periodic();      // cap enforcement between creations (audit §1 hole)
     dm_peak_watch_stat(frame);   // [peak-watch] named GPU slices + texcache counters (observe only)
     pk_prev_hit = cs.hits; pk_prev_miss = cs.misses; pk_prev_added = cs.added;
     pk_prev_samples = samples; pk_prev_presses = presses; pk_prev_drags = drags;

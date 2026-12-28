@@ -46,6 +46,7 @@
 // logged before/during/after the bake and in the periodic memory line.
 //
 #include <sys/sysctl.h>
+#include <malloc/malloc.h>
 // Resume: Documents/dm_bake_checkpoint.tsv (beside DM_SAVE, never inside
 // the save) records each finished item under an identity hash of the
 // shader map + pair list + chain + device + OS build. A kill mid-bake
@@ -685,12 +686,17 @@ static void dm_peak_watch_stat(unsigned long long frame) {
         // Spare/ghost texture pointer sets from the serial tables.
         CFMutableSetRef spare_set = CFSetCreateMutable(NULL, 0, NULL);
         CFMutableSetRef ghost_set = CFSetCreateMutable(NULL, 0, NULL);
+        CFMutableSetRef pkg_set = CFSetCreateMutable(NULL, 0, NULL);
         pthread_mutex_lock(&g_smu);
         for (uint32_t i = 0; i < g_by_serial.cap; i++) {
             if (!g_by_serial.vals[i]) continue;
             id holder = (__bridge id)g_by_serial.vals[i];
-            if ([holder isKindOfClass:[NvPkg class]] && ((NvPkg *)holder)->spare)
-                CFSetAddValue(spare_set, (__bridge const void *)((NvPkg *)holder)->spare);
+            if ([holder isKindOfClass:[NvPkg class]]) {
+                if (((NvPkg *)holder)->tex)
+                    CFSetAddValue(pkg_set, (__bridge const void *)((NvPkg *)holder)->tex);
+                if (((NvPkg *)holder)->spare)
+                    CFSetAddValue(spare_set, (__bridge const void *)((NvPkg *)holder)->spare);
+            }
         }
         unsigned ghost_n = g_ghost.n;
         for (uint32_t i = 0; i < g_ghost.cap; i++) {
@@ -707,7 +713,14 @@ static void dm_peak_watch_stat(unsigned long long frame) {
         pthread_mutex_unlock(&g_res_mu);
         uint64_t root_tex = 0, root_buf = 0, root_other = 0;
         uint64_t tex_cache = 0, tex_spare = 0, tex_ghost = 0, tex_rt = 0, tex_other = 0;
+        uint64_t tex_pkg = 0, tex_depth = 0, tex_swap = 0, tex_msaa = 0;
+        uint64_t fmt_rgba8 = 0, fmt_bgra8 = 0, fmt_rgba16f = 0, fmt_depth = 0, fmt_other = 0;
         uint64_t tex_n = 0, buf_n = 0;
+        // Largest 8 root textures (w x h format MB kind) for [peak-ram].
+        struct { uint64_t bytes; unsigned w, h, fmt, kind; } largest[8] = {{0}};
+        pthread_mutex_lock(&g_pk_rt_mu);
+        CFMutableSetRef rt_set = g_pk_rt_set ? CFSetCreateMutableCopy(NULL, 0, g_pk_rt_set) : NULL;
+        pthread_mutex_unlock(&g_pk_rt_mu);
         CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, NULL);
         for (id<MTLResource> r in roots) {
             if ([r conformsToProtocol:@protocol(MTLBuffer)]) {
@@ -727,13 +740,38 @@ static void dm_peak_watch_stat(unsigned long long frame) {
             if (CFSetContainsValue(seen, k)) continue;
             CFSetAddValue(seen, k);
             tex_n++; root_tex += mt.allocatedSize;
-            if (dm_texcache_is_resident(mt)) tex_cache += mt.allocatedSize;
-            else if (CFSetContainsValue(spare_set, k)) tex_spare += mt.allocatedSize;
-            else if (CFSetContainsValue(ghost_set, k)) tex_ghost += mt.allocatedSize;
-            else if (mt.usage & MTLTextureUsageRenderTarget) tex_rt += mt.allocatedSize;
-            else tex_other += mt.allocatedSize;
+            // Kind by holder/tag, never by usage bit (test3 rt split bug):
+            // 0 cache 1 packaged 2 spare 3 ghost 4 rt-tagged 5 depth 6 other
+            unsigned kind;
+            int is_depth = (int)mt.pixelFormat >= 250 && (int)mt.pixelFormat <= 262;
+            if (dm_texcache_is_resident(mt)) { tex_cache += mt.allocatedSize; kind = 0; }
+            else if (CFSetContainsValue(pkg_set, k)) { tex_pkg += mt.allocatedSize; kind = 1; }
+            else if (CFSetContainsValue(spare_set, k)) { tex_spare += mt.allocatedSize; kind = 2; }
+            else if (CFSetContainsValue(ghost_set, k)) { tex_ghost += mt.allocatedSize; kind = 3; }
+            else if (rt_set && CFSetContainsValue(rt_set, k)) { tex_rt += mt.allocatedSize; kind = 4; }
+            else if (is_depth) { tex_depth += mt.allocatedSize; kind = 5; }
+            else { tex_other += mt.allocatedSize; kind = 6; }
+            if (mt.width == 1920 && mt.height == 1080) tex_swap += mt.allocatedSize;
+            if (mt.sampleCount > 1) tex_msaa += mt.allocatedSize;
+            switch ((unsigned)mt.pixelFormat) {
+                case 70: fmt_rgba8 += mt.allocatedSize; break;    // RGBA8Unorm
+                case 80: fmt_bgra8 += mt.allocatedSize; break;    // BGRA8Unorm
+                case 115: fmt_rgba16f += mt.allocatedSize; break; // RGBA16Float
+                default:
+                    if (is_depth) fmt_depth += mt.allocatedSize;
+                    else fmt_other += mt.allocatedSize;
+                    break;
+            }
+            for (int li = 0; li < 8; li++) if (mt.allocatedSize > largest[li].bytes) {
+                memmove(&largest[li + 1], &largest[li], (7 - li) * sizeof largest[0]);
+                largest[li] = (typeof(largest[0])){mt.allocatedSize,
+                    (unsigned)mt.width, (unsigned)mt.height,
+                    (unsigned)mt.pixelFormat, kind};
+                break;
+            }
         }
-        CFRelease(seen); CFRelease(spare_set); CFRelease(ghost_set);
+        CFRelease(seen); CFRelease(spare_set); CFRelease(ghost_set); CFRelease(pkg_set);
+        if (rt_set) CFRelease(rt_set);
         // Guest pools: resident windows are inside root buffers; the
         // non-resident no-copy buffers are the named gap slice.
         uint64_t pool_nonres = 0, pool_res = 0, dead_pool = 0;
@@ -768,7 +806,7 @@ static void dm_peak_watch_stat(unsigned long long frame) {
         uint64_t named = root_tex + root_buf + root_other + pool_nonres + drawable_est;
         int64_t residual = (int64_t)gpu - (int64_t)named;
         MLOG("[peak-watch] frame=%llu gpu=%lluMB root_tex=%lluMB/%llu "
-             "(cache=%llu spare=%llu ghost=%llu rt_or_swapchain=%llu other_asset=%llu) "
+             "(cache=%llu packaged=%llu spare=%llu ghost=%llu rt_tagged=%llu depth=%llu other_asset=%llu) "
              "root_buf=%lluMB/%llu (staging_slots=%llu arenas=%llu c1=%llu pool_windows=%llu) "
              "root_other=%lluMB pool_nonresident=%lluMB pools=%d/%d dead_pools=%lluMB "
              "drawables_est=%lluMB/%u shader_cache=%lu pso=%u pso_fail=%u archive_added=%llu "
@@ -782,12 +820,14 @@ static void dm_peak_watch_stat(unsigned long long frame) {
              "evictions=%llu evict=%lluMB reloads=%llu reload_max=%llums stall8=%llu",
              frame, (unsigned long long)(gpu >> 20),
              (unsigned long long)(root_tex >> 20), (unsigned long long)tex_n,
-             (unsigned long long)(tex_cache >> 20), (unsigned long long)(tex_spare >> 20),
+             (unsigned long long)(tex_cache >> 20), (unsigned long long)(tex_pkg >> 20),
+             (unsigned long long)(tex_spare >> 20),
              (unsigned long long)(tex_ghost >> 20), (unsigned long long)(tex_rt >> 20),
+             (unsigned long long)(tex_depth >> 20),
              (unsigned long long)(tex_other >> 20),
              (unsigned long long)(root_buf >> 20), (unsigned long long)buf_n,
              (unsigned long long)(staging >> 20), (unsigned long long)(arenas >> 20),
-             (unsigned long long)(g_c1_alloc_bytes >> 20),
+             (unsigned long long)(((g_c1_banks ? g_c1_banks.count : 0) * (4ull << 20)) >> 20),
              (unsigned long long)(pool_res >> 20),
              (unsigned long long)(root_other >> 20),
              (unsigned long long)(pool_nonres >> 20), pools_res_n, pools_live,
@@ -825,5 +865,187 @@ static void dm_peak_watch_stat(unsigned long long frame) {
              (unsigned long long)tc.reloads,
              (unsigned long long)tc.reload_max_ms,
              (unsigned long long)tc.reload_stall8);
+        // ---- [peak-ram] detailed watcher block (observe only) ----
+        // Named slices + explicit unnamed = footprint and = Metal, checked
+        // in-log. DM_PEAK_RAMLOG=0 (or DM_PEAK_LOG=0) disables. No purge,
+        // evict or allocation decision reads this state.
+        if (dm_peak_ramlog_on()) {
+            uint64_t ram_t0 = bp_now();
+            static uint64_t ram_seq, peak_fp, min_avail;
+            static uint64_t vm_anon, vm_file, vm_code, vm_other, vm_walk_ms, vm_stale;
+            static int vm_disabled;
+            uint64_t fp = dm_bake_footprint();
+            unsigned long long avail_mb = 0;
+#if TARGET_OS_IPHONE
+            avail_mb = (unsigned long long)(os_proc_available_memory() >> 20);
+#endif
+            if (fp > peak_fp) peak_fp = fp;
+            if (!min_avail || avail_mb < min_avail) min_avail = avail_mb;
+            // VM region walk every 1800 frames (proxy buckets by pager/
+            // protection; resident pages, may exceed footprint via shared
+            // file cache -- labelled proxy, never faked as charged truth).
+            if (!vm_disabled && frame % 1800 == 0) {
+                uint64_t w0 = bp_now();
+                uint64_t a = 0, f = 0, c = 0, o = 0;
+                vm_address_t addr = 0;
+                for (;;) {
+                    vm_size_t len = 0;
+                    vm_region_submap_info_data_64_t info;
+                    natural_t depth = 0;
+                    mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+                    kern_return_t kr;
+                    for (;;) {
+                        kr = vm_region_recurse_64(mach_task_self(), &addr, &len,
+                                                  &depth, (vm_region_recurse_info_t)&info, &cnt);
+                        if (kr != KERN_SUCCESS || !info.is_submap) break;
+                        depth++; cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+                    }
+                    if (kr != KERN_SUCCESS || !len) break;
+                    uint64_t resident = (uint64_t)info.pages_resident * (uint64_t)getpagesize();
+                    if (info.external_pager) f += resident;
+                    else if (info.protection & VM_PROT_EXECUTE) c += resident;
+                    else if (info.protection & VM_PROT_WRITE) a += resident;
+                    else o += resident;
+                    addr += len;
+                }
+                vm_anon = a; vm_file = f; vm_code = c; vm_other = o;
+                vm_walk_ms = (bp_now() - w0) / 1000000;
+                vm_stale = 0;
+                if (vm_walk_ms > 20) { vm_disabled = 1; }
+            } else vm_stale++;
+            malloc_statistics_t mst; memset(&mst, 0, sizeof mst);
+            malloc_zone_statistics(NULL, &mst);
+            uint64_t c1_banks = (uint64_t)(g_c1_banks ? g_c1_banks.count : 0) * (4ull << 20);
+            uint64_t buf_named = staging + arenas + c1_banks + pool_res;
+            int64_t buf_other = (int64_t)root_buf - (int64_t)buf_named;
+            uint64_t metal_named = root_tex + root_buf + root_other + pool_nonres + drawable_est;
+            int64_t unnamed_metal = (int64_t)gpu - (int64_t)metal_named;
+            // Footprint named: private root textures + host staging/arenas/
+            // c1 banks + malloc in-use. Remainder is guest Unity heap/pools,
+            // FMOD, bundle decompression, code, stacks, GPU driver -- host
+            // cannot split it further; VM buckets above are the proxy split.
+            uint64_t fp_named = root_tex + staging + arenas + c1_banks + (uint64_t)mst.size_in_use;
+            int64_t unnamed_fp = (int64_t)fp - (int64_t)fp_named;
+            uint64_t att = tc.att_ordinary + tc.att_packaged + tc.att_shared + tc.att_have;
+            uint64_t reasons = tc.hits + tc.r_already + tc.r_no_mem + tc.r_target +
+                tc.r_format + tc.r_flags + tc.r_cpu_written + tc.r_size_not_candidate +
+                tc.r_hash_no_match + tc.r_wh_mismatch + tc.r_padded_source +
+                tc.cache_missing + tc.r_disabled;
+            // Archive shard file bytes (small directory, capped scan).
+            uint64_t archive_bytes = 0; unsigned archive_files = 0;
+            NSString *arc_root = [[NSSearchPathForDirectoriesInDomains(
+                NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject]
+                stringByAppendingPathComponent:@"NXPipelineCache"];
+            NSDirectoryEnumerator *en = [NSFileManager.defaultManager enumeratorAtPath:arc_root];
+            for (NSString *rel in en) {
+                if (archive_files >= 64) break;
+                if ([rel.lastPathComponent hasPrefix:@"pipelines-"] &&
+                    [rel hasSuffix:@".metalarc"]) {
+                    NSDictionary *at = [NSFileManager.defaultManager
+                        attributesOfItemAtPath:[arc_root stringByAppendingPathComponent:rel] error:nil];
+                    archive_bytes += [at fileSize]; archive_files++;
+                }
+            }
+            ram_seq++;
+            MLOG("[peak-ram] seq=%llu frame=%llu footprint=%lluMB peak_footprint=%lluMB avail=%lluMB min_avail=%lluMB metal=%lluMB "
+                 "metal_named=%lluMB unnamed_metal=%lldMB sum_metal_ok=%d "
+                 "tex cache=%llu packaged=%llu spare=%llu ghost=%llu rt_tagged=%llu depth=%llu other=%llu swap1080p=%llu msaa=%llu "
+                 "fmt rgba8=%llu bgra8=%llu rgba16f=%llu depth=%llu other=%llu "
+                 "buf root=%llu pool_resident=%llu staging=%llu arenas=%llu c1_banks=%llu buf_other=%lld pool_nonresident=%llu dead_pools=%llu "
+                 "drawables_est=%lluMB/%u root_other=%llu deferred=%llu/%lluMB",
+                 (unsigned long long)ram_seq, frame,
+                 (unsigned long long)(fp >> 20), (unsigned long long)(peak_fp >> 20),
+                 avail_mb, (unsigned long long)min_avail,
+                 (unsigned long long)(gpu >> 20),
+                 (unsigned long long)(metal_named >> 20),
+                 (long long)(unnamed_metal >> 20),
+                 llabs(unnamed_metal) <= (int64_t)gpu / 20 + (1 << 20),
+                 (unsigned long long)(tex_cache >> 20), (unsigned long long)(tex_pkg >> 20),
+                 (unsigned long long)(tex_spare >> 20), (unsigned long long)(tex_ghost >> 20),
+                 (unsigned long long)(tex_rt >> 20), (unsigned long long)(tex_depth >> 20),
+                 (unsigned long long)(tex_other >> 20), (unsigned long long)(tex_swap >> 20),
+                 (unsigned long long)(tex_msaa >> 20),
+                 (unsigned long long)(fmt_rgba8 >> 20), (unsigned long long)(fmt_bgra8 >> 20),
+                 (unsigned long long)(fmt_rgba16f >> 20), (unsigned long long)(fmt_depth >> 20),
+                 (unsigned long long)(fmt_other >> 20),
+                 (unsigned long long)(root_buf >> 20), (unsigned long long)(pool_res >> 20),
+                 (unsigned long long)(staging >> 20), (unsigned long long)(arenas >> 20),
+                 (unsigned long long)(c1_banks >> 20), (long long)(buf_other >> 20),
+                 (unsigned long long)(pool_nonres >> 20), (unsigned long long)(dead_pool >> 20),
+                 (unsigned long long)(drawable_est >> 20), drawable_n,
+                 (unsigned long long)(root_other >> 20),
+                 (unsigned long long)deferred_n, (unsigned long long)(deferred_bytes >> 20));
+            MLOG("[peak-ram] seq=%llu footprint_named=%lluMB unnamed_footprint=%lldMB "
+                 "unnamed_explained=guest-unity-heap+guest-pools+fmod+bundle-decompress+code+stacks+gpu-driver "
+                 "malloc_in_use=%lluMB malloc_allocated=%lluMB vm_proxy anon_rw=%lluMB file=%lluMB code_exec=%lluMB other=%lluMB "
+                 "vm_walk_ms=%llu vm_stale=%llu vm_disabled=%d "
+                 "c1_alloc_cumulative=%lluMB c1_exclusive_created=%llu shader_cache=%lu pso=%u "
+                 "archive files=%u bytes=%lluMB added=%llu saved=%llu write_failed=%d loaded=%d",
+                 (unsigned long long)ram_seq,
+                 (unsigned long long)(fp_named >> 20), (long long)(unnamed_fp >> 20),
+                 (unsigned long long)(mst.size_in_use >> 20),
+                 (unsigned long long)(mst.size_allocated >> 20),
+                 (unsigned long long)(vm_anon >> 20), (unsigned long long)(vm_file >> 20),
+                 (unsigned long long)(vm_code >> 20), (unsigned long long)(vm_other >> 20),
+                 (unsigned long long)vm_walk_ms, (unsigned long long)vm_stale, vm_disabled,
+                 (unsigned long long)(g_c1_alloc_bytes >> 20),
+                 (unsigned long long)g_c1_exclusive,
+                 (unsigned long)(g_shcache ? g_shcache.count : 0), g_pso.n,
+                 archive_files, (unsigned long long)(archive_bytes >> 20),
+                 (unsigned long long)cs.added, (unsigned long long)cs.saved,
+                 cs.write_failed, cs.loaded);
+            MLOG("[peak-ram] seq=%llu texcache attempts=%llu (ordinary=%llu packaged=%llu shared=%llu have=%llu) "
+                 "registered_hits=%llu already=%llu reasons no_mem=%llu target=%llu format=%llu flags=%llu cpu_written=%llu "
+                 "size_not_candidate=%llu hash_no_match=%llu wh_mismatch=%llu padded_source=%llu cache_missing=%llu disabled=%llu "
+                 "reasons_sum=%llu attempts_sum_ok=%d resident=%lluMB/%llu cap=%lluMB coverage_pct=%llu "
+                 "evictions=%llu evict_skipped gpu_written=%llu dirty=%llu holder=%llu periodic_enforces=%llu periodic_evict=%lluMB "
+                 "reloads=%llu reload_max=%llums stall8=%llu spare_trim=%lluMB staging_trim=%lluMB",
+                 (unsigned long long)ram_seq, (unsigned long long)att,
+                 (unsigned long long)tc.att_ordinary, (unsigned long long)tc.att_packaged,
+                 (unsigned long long)tc.att_shared, (unsigned long long)tc.att_have,
+                 (unsigned long long)tc.hits, (unsigned long long)tc.r_already,
+                 (unsigned long long)tc.r_no_mem, (unsigned long long)tc.r_target,
+                 (unsigned long long)tc.r_format, (unsigned long long)tc.r_flags,
+                 (unsigned long long)tc.r_cpu_written,
+                 (unsigned long long)tc.r_size_not_candidate,
+                 (unsigned long long)tc.r_hash_no_match,
+                 (unsigned long long)tc.r_wh_mismatch,
+                 (unsigned long long)tc.r_padded_source,
+                 (unsigned long long)tc.cache_missing,
+                 (unsigned long long)tc.r_disabled,
+                 (unsigned long long)reasons, att == reasons,
+                 (unsigned long long)(tc.resident_bytes >> 20),
+                 (unsigned long long)tc.resident_n,
+                 (unsigned long long)(tc.cap_bytes >> 20),
+                 (unsigned long long)(root_tex ? tc.resident_bytes * 100 / root_tex : 0),
+                 (unsigned long long)tc.evictions,
+                 (unsigned long long)tc.evict_skipped_gpu_written,
+                 (unsigned long long)tc.evict_skipped_dirty,
+                 (unsigned long long)tc.evict_skipped_holder,
+                 (unsigned long long)tc.periodic_enforces,
+                 (unsigned long long)(tc.periodic_evict_bytes >> 20),
+                 (unsigned long long)tc.reloads, (unsigned long long)tc.reload_max_ms,
+                 (unsigned long long)tc.reload_stall8,
+                 (unsigned long long)(tc.spare_trim_bytes >> 20),
+                 (unsigned long long)(tc.staging_trim_bytes >> 20));
+            {
+                char big[512]; int off = 0;
+                static const char *kind_name[] = {"cache", "packaged", "spare", "ghost", "rt", "depth", "other"};
+                for (int li = 0; li < 8 && largest[li].bytes; li++)
+                    off += snprintf(big + off, sizeof big - off, " %ux%u fmt%u %lluMB %s;",
+                                    largest[li].w, largest[li].h, largest[li].fmt,
+                                    (unsigned long long)(largest[li].bytes >> 20),
+                                    kind_name[largest[li].kind]);
+                MLOG("[peak-ram] seq=%llu largest_tex:%s logger_ms=%.2f watch_dropped=%llu",
+                     (unsigned long long)ram_seq, big,
+                     (bp_now() - ram_t0) / 1e6,
+                     (unsigned long long)g_watch_dropped);
+            }
+            if (unnamed_fp < 0 || llabs(unnamed_metal) > (int64_t)gpu / 4)
+                MLOG("[RED] [peak-ram] seq=%llu accounting check unnamed_footprint=%lldMB unnamed_metal=%lldMB (double-count or missing slice; slices above are the evidence)",
+                     (unsigned long long)ram_seq, (long long)(unnamed_fp >> 20),
+                     (long long)(unnamed_metal >> 20));
+            MLOG("[peak-ram-end] seq=%llu frame=%llu", (unsigned long long)ram_seq, frame);
+        }
     } } @catch (NSException *e) { g_watch_dropped++; }
 }

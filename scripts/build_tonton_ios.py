@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 17
+OVERLAY_VERSION = 18
 
 
 def say(message):
@@ -304,6 +304,8 @@ def classic_engine(cache):
                     'static int dm_texcache_initial(const tex_t *, id<MTLTexture>);\n'
                     'static int dm_texcache_reload(const tex_t *, id<MTLTexture> *);\n'
                     'static void dm_texcache_touch(id<MTLTexture>);\n'
+                    'static void dm_texcache_register_packaged(const tex_t *, id<MTLTexture>);\n'
+                    'static void dm_texcache_register_resolved(const tex_t *, id, int);\n'
                     'static void dm_texcache_forget(uint64_t);\n'
                     'static int dm_texcache_spare_keep(id<MTLTexture>);\n'
                     'static id<MTLTexture> tex_mtl_(const tex_t *ct);')
@@ -312,13 +314,18 @@ def classic_engine(cache):
                     '#include "dm_texcache.inc"\n'
                     'static void tex_format_stat(void) {')
             replace(legacy_renderer,
+                    '        tex_put(t->serial, pk);\n        return pk->tex;',
+                    '        tex_put(t->serial, pk);\n'
+                    '        dm_texcache_register_packaged(t, pk->tex);   // test3 fix: packaged branch never registered (registered=0)\n'
+                    '        return pk->tex;')
+            replace(legacy_renderer,
                     '    if (have) return have;',
-                    '    if (have) { dm_texcache_touch((id<MTLTexture>)have); return have; }\n'
+                    '    if (have) { dm_texcache_register_resolved(t, have, 3); return have; }\n'
                     '    { id<MTLTexture> reloaded = nil;   // evicted cache-proven texture: reload from disk cache\n'
                     '      if (dm_texcache_reload(t, &reloaded)) return reloaded; }')
             replace(legacy_renderer,
                     '    if (shared) { tex_put(t->serial, shared); return shared; }',
-                    '    if (shared) { tex_put(t->serial, shared); dm_texcache_touch((id<MTLTexture>)shared); return shared; }')
+                    '    if (shared) { tex_put(t->serial, shared); dm_texcache_register_resolved(t, shared, 2); return shared; }')
             replace(legacy_renderer,
                     '        res_add(mt); if (!legacy_initial_content(t, mt)) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); }   // register residency before initialization',
                     '        res_add(mt); if (!dm_texcache_initial(t, mt)) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); }   // register residency before initialization; texcache proves cache backing by content hash, else today\'s initial-content path')
@@ -333,6 +340,14 @@ def classic_engine(cache):
                     'void mtl_tex_release(tex_t *t) {\n    if (!t->serial) return;',
                     'void mtl_tex_release(tex_t *t) {\n    if (!t->serial) return;\n'
                     '    dm_texcache_forget(t->serial);   // guest finalized it: registry must not pin it')
+            replace(legacy_renderer,
+                    '        attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i]);',
+                    '        attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i]);\n'
+                    '        dm_peak_rt_note(pd.colorAttachments[i].texture);   // RT tag by attachment use, not usage bit')
+            replace(legacy_renderer,
+                    '        attach(pd.depthAttachment, R.rt.depth, &R.rt.dview, R.rt.has_dview);',
+                    '        attach(pd.depthAttachment, R.rt.depth, &R.rt.dview, R.rt.has_dview);\n'
+                    '        dm_peak_rt_note(pd.depthAttachment.texture);')
             replace('dm/ios/Sources/front_ios.m',
                     '- (void)layoutSubviews {\n    [super layoutSubviews];\n'
                     '    CAMetalLayer *l = (CAMetalLayer *)self.layer;\n'
@@ -377,45 +392,12 @@ def classic_engine(cache):
             #    main.m (log + breadcrumb dump + ghost/deferred purge
             #    in dm_peak_log.inc). Log generations already exist in
             #    classic main.m (Logs/previous-1..4 + crash archive).
-            pcache = 'dm/gfx/nvn/nvn_pipeline_cache.m'
-            replace(pcache, '#define CACHE_ABI "nvn-ios17-pso-8"',
-                    '#define CACHE_ABI "nvn-ios17-pso-9"   // pso-9: fragment-less never archived, serialize failure resets (test1 poison)')
-            replace(pcache, 'static id<MTLBinaryArchive> archive;',
-                    'static id<MTLBinaryArchive> archive;\n'
-                    'static id<MTLDevice> cache_device;   // for archive reset after a serialize failure\n'
-                    'static int flush_failures, fragmentless_logged;')
-            replace(pcache, '    if (initialized) return;\n    initialized = 1;',
-                    '    if (initialized) return;\n    initialized = 1; cache_device = device;')
-            replace(pcache, '    if (save_scheduled || !archive || stats.write_failed) return;',
-                    '    if (save_scheduled || !archive) return;   // write_failed no longer poisons later saves (archive was reset)')
-            replace(pcache,
-                    '    BOOL eligible = archive && can_archive(desc.vertexFunction) && can_archive(desc.fragmentFunction);',
-                    '    BOOL eligible = archive && desc.vertexFunction && desc.fragmentFunction && can_archive(desc.vertexFunction) && can_archive(desc.fragmentFunction);\n'
-                    '    if (archive && (!desc.vertexFunction || !desc.fragmentFunction) && fragmentless_logged < 4) {\n'
-                    '        fragmentless_logged++;\n'
-                    '        PCLOG("fragment/vertex-less render descriptor not archived (depth-only/TF): vertex=%d fragment=%d rasterization=%d", !!desc.vertexFunction, !!desc.fragmentFunction, (int)desc.rasterizationEnabled);\n'
-                    '    }')
-            replace(pcache,
-                    '        if (!archive || stats.added == stats.saved || stats.write_failed) { pthread_mutex_unlock(&cache_mu); return; }',
-                    '        if (!archive || stats.added == stats.saved) { pthread_mutex_unlock(&cache_mu); return; }')
-            replace(pcache,
-                    '            PCLOG("saved added=%llu hits=%llu misses=%llu bypassed=%llu bytes=%llu", stats.saved, stats.hits, stats.misses, stats.bypassed, [attr fileSize]);',
-                    '            PCLOG("saved added=%llu hits=%llu misses=%llu bypassed=%llu bytes=%llu flush_failures=%d%s", stats.saved, stats.hits, stats.misses, stats.bypassed, [attr fileSize], flush_failures, flush_failures ? " (recovered after reset)" : "");')
-            replace(pcache,
-                    '        } else { stats.write_failed = 1; PCLOG("persistence failed; previous archive retained: %s", error ? error.localizedDescription.UTF8String : "space/size/atomic write check"); }',
-                    '        } else {\n'
-                    '            // Never poison persistence for the whole process:\n'
-                    '            // keep the previous archive file, reset the\n'
-                    '            // in-memory archive so later pipelines persist.\n'
-                    '            // write_failed stays set this process so the bake\n'
-                    '            // checkpoint is invalidated and rebaked next launch.\n'
-                    '            stats.write_failed = 1; flush_failures++;\n'
-                    '            PCLOG("persistence failed (#%d); previous archive file retained, in-memory archive reset so later pipelines can persist: %s", flush_failures, error ? error.localizedDescription.UTF8String : "space/size/atomic write check");\n'
-                    '            NSError *reset_error = nil;\n'
-                    '            archive = cache_device ? [cache_device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&reset_error] : nil;\n'
-                    '            stats.added = 0; stats.saved = 0; stats.loaded = 0;\n'
-                    '            if (!archive) { stats.disabled = 1; PCLOG("archive reset failed, persistence disabled: %s", reset_error.localizedDescription.UTF8String); }\n'
-                    '        }')
+            # Test3 archive fix: sharded archive copy (8 shards, exact
+            # flush-failure stage/size/free log, reset only failing shard).
+            # Based on classic+pso-9 overlay, eligibility unchanged.
+            shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/nvn_pipeline_cache.m',
+                            engine / 'dm/gfx/nvn/nvn_pipeline_cache.m')
+            additions.append(engine / 'dm/gfx/nvn/nvn_pipeline_cache.m')
             replace(legacy_renderer,
                     '        for (NSString *line in rows) {\n'
                     '            prepare_foreground_wait();\n'
