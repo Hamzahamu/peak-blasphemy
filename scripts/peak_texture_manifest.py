@@ -746,6 +746,37 @@ def summarise(rows, stats, errors):
     }
 
 
+BUNDLE_COLUMNS = ["path", "romfs_offset", "size", "category", "is_bundle"]
+
+def bundle_category(path):
+    """Whole-game coverage category (audit census: scene 718, FMOD bank
+    79, video mp4 20, font 1, other bundle 590 = 1,408 bundles; plus
+    20 non-bundle files). Priority order matters: mp4/bank/font before
+    scene, exactly as the census classification."""
+    low = path.lower()
+    if low.endswith(".bundle"):
+        if "mp4" in low:
+            return "video", 1
+        if "bank" in low:
+            return "audio_fmod_bank", 1
+        if "font" in low:
+            return "font", 1
+        if "scene" in low:
+            return "scene", 1
+        return "other_bundle", 1
+    if low.endswith((".json", ".xml", ".dat", ".config")):
+        return "metadata_catalog", 0
+    return "nonbundle_other", 0
+
+def bundle_manifest_rows(romfs_path):
+    rows = []
+    for path, off, size in read_romfs_index(romfs_path):
+        cat, is_bundle = bundle_category(path)
+        rows.append({"path": path, "romfs_offset": off, "size": size,
+                     "category": cat, "is_bundle": is_bundle})
+    return rows
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--romfs", required=True, help="private romfs.img")
@@ -755,6 +786,10 @@ def main(argv=None):
     ap.add_argument("--out", required=True,
                     help="manifest TSV path (PRIVATE directory only)")
     ap.add_argument("--summary", help="optional summary JSON path (private)")
+    ap.add_argument("--bundle-out",
+                    help="whole-game bundle/file manifest TSV (PRIVATE only): "
+                         "every romfs file with coverage category, for "
+                         "first-launch page-warm + [peak-coverage] counts")
     args = ap.parse_args(argv)
 
     common = {}
@@ -772,6 +807,17 @@ def main(argv=None):
         f.write("\t".join(COLUMNS) + "\n")
         for r in rows:
             f.write("\t".join(_esc(r[c]) for c in COLUMNS) + "\n")
+    if args.bundle_out:
+        brows = bundle_manifest_rows(args.romfs)
+        os.makedirs(os.path.dirname(os.path.abspath(args.bundle_out)),
+                    exist_ok=True)
+        with open(args.bundle_out, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\t".join(BUNDLE_COLUMNS) + "\n")
+            for r in brows:
+                f.write("\t".join(_esc(r[c]) for c in BUNDLE_COLUMNS) + "\n")
+        cats = collections.Counter(r["category"] for r in brows)
+        print("bundle_manifest rows", len(brows), "bundles",
+              sum(r["is_bundle"] for r in brows), dict(sorted(cats.items())))
     summary = summarise(rows, stats, errors)
     summary["manifest_bytes"] = os.path.getsize(args.out)
     h = hashlib.sha256()

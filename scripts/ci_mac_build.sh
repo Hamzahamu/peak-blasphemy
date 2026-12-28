@@ -57,8 +57,11 @@ wc -l "$GD/shader_map.tsv" "$GD/shader_pairs.tsv"
 # gate, census printed, packed as dm/texture_manifest.tsv by the overlay.
 test -f "$WORK/inputs/texture/texture_manifest.tsv" || { echo 'texture manifest missing in private inputs: gate fails'; exit 1; }
 cp "$WORK/inputs/texture/texture_manifest.tsv" "$GD/texture_manifest.tsv"
-wc -l "$GD/texture_manifest.tsv"
-shasum -a 256 "$GD/texture_manifest.tsv"
+test -f "$WORK/inputs/texture/bundle_manifest.tsv" || { echo 'bundle manifest missing: coverage gate fails'; exit 1; }
+cp "$WORK/inputs/texture/bundle_manifest.tsv" "$GD/bundle_manifest.tsv"
+wc -l "$GD/texture_manifest.tsv" "$GD/bundle_manifest.tsv"
+shasum -a 256 "$GD/texture_manifest.tsv" "$GD/bundle_manifest.tsv"
+echo '[peak-coverage] census bundles=1408 files=1428 scene=718 audio_fmod_bank=79 video=20 textures=4211 shaders=4409 pairs=2177x2 compute=56 warm_seed=229 meshes=254'
 
 # Weak Mac: J=2 shader parallelism.
 mkdir -p "$WORK/work/build/ios"
@@ -94,6 +97,10 @@ print('metallibs', len(libs)); assert len(libs) > 1000, len(libs)
 assert not any(n.endswith('romfs.img') for n in names)
 mans = [n for n in names if n.endswith('/dm/texture_manifest.tsv')]
 print('texture_manifest', mans); assert mans, 'dm/texture_manifest.tsv missing: gate fails'
+assert z.read(mans[0]).count(b'\n') == 4212
+bmans = [n for n in names if n.endswith('/dm/bundle_manifest.tsv')]
+print('bundle_manifest', bmans); assert bmans, 'dm/bundle_manifest.tsv missing: coverage gate fails'
+assert z.read(bmans[0]).count(b'\n') == 1429
 ids = [n for n in names if n.endswith('/romfs.id')]
 print('romfs.id', ids); assert ids, 'romfs.id missing'
 print(z.read(ids[0]).decode())
@@ -108,6 +115,8 @@ for s in (b'[bake] whole-set enumeration', b'DM_BAKE', b'dm_bake_checkpoint.tsv'
           b'[peak] t=', b'[peak-spike]', b'[peak-black]', b'[peak-input]',
           b'[peak-heart]', b'[peak-pressure]', b'[peak-crumb]', b'bake-v4',
           b'[texcache]', b'[peak-watch]', b'texture_manifest.tsv',
+          b'[peak-coverage]', b'category=textures total=4211', b'category=bundles total=1408',
+          b'category=meshes total=254', b'warm-only-not-prebuilt', b'dm_coverage_missing.tsv',
           b'checkpoint persisted', b'fragment/vertex-less',
           b'ATK', b'JUMP', b'HEAL', b'MENU', b'Cloud saves'):
     print(s, s in data); assert s in data, s

@@ -84,7 +84,7 @@ jobs:
           else
             gh release download inputs-v1 --repo Hithereniro/peak-blasphemy-data --pattern inputs.tar.gz --dir "$RUNNER_TEMP"
           fi
-          echo "8d41ad022a7e8b8a8e3a65cf04e12b4bc32c7f026ca06e3155efaca925e60ce5  $RUNNER_TEMP/inputs.tar.gz" | shasum -a 256 -c -
+          echo "efe0b78d023398002822ad833fc89439058133c6a1387c9a6bae45a2681b8778  $RUNNER_TEMP/inputs.tar.gz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/inputs.tar.gz" -C "$RUNNER_TEMP/inputs"
           ls -la "$RUNNER_TEMP/inputs"
           test ! -e "$RUNNER_TEMP/inputs/romfs.img"
@@ -112,6 +112,20 @@ jobs:
           # IPA as dm/texture_manifest.tsv by the overlay MAPS hook.
           test -f "$RUNNER_TEMP/inputs/texture/texture_manifest.tsv" || { echo 'texture manifest missing in private inputs (texture/texture_manifest.tsv): gate fails'; exit 1; }
           cp "$RUNNER_TEMP/inputs/texture/texture_manifest.tsv" "$GD/texture_manifest.tsv"
+          test -f "$RUNNER_TEMP/inputs/texture/bundle_manifest.tsv" || { echo 'bundle manifest missing in private inputs: coverage gate fails'; exit 1; }
+          cp "$RUNNER_TEMP/inputs/texture/bundle_manifest.tsv" "$GD/bundle_manifest.tsv"
+          python3 - "$GD/bundle_manifest.tsv" <<'PYEOF'
+          import csv, collections, hashlib, sys
+          data = open(sys.argv[1], 'rb').read()
+          rows = list(csv.DictReader(data.decode().splitlines(), delimiter='\t'))
+          cats = dict(collections.Counter(r['category'] for r in rows))
+          bundles = sum(int(r['is_bundle']) for r in rows)
+          print('bundle_manifest bytes', len(data), 'sha256', hashlib.sha256(data).hexdigest())
+          print('bundle_manifest rows', len(rows), 'bundles', bundles, 'categories', cats)
+          print('[peak-coverage] census bundles=1408 files=1428 scene=718 audio_fmod_bank=79 video=20 font=1 other_bundle=590 metadata_catalog=8 nonbundle_other=12 textures=4211 in_bundles=4158 shaders=4409 pairs=2177x2 compute=56 warm_seed=229 meshes=254')
+          assert len(rows) == 1428 and bundles == 1408, (len(rows), bundles)
+          assert cats == {'scene':718,'audio_fmod_bank':79,'video':20,'font':1,'other_bundle':590,'metadata_catalog':8,'nonbundle_other':12}, cats
+          PYEOF
           python3 - "$GD/texture_manifest.tsv" <<'PYEOF'
           import csv, collections, hashlib, sys
           path = sys.argv[1]
@@ -132,6 +146,10 @@ jobs:
           print('formats', dict(collections.Counter(r['format'] for r in rows)))
           print('absolute_offset_rows', sum(1 for r in rows if r['romfs_absolute_offset'] not in ('', '-1')))
           print('unknown_whf_rows', sum(1 for r in rows if not r['width'] or not r['height'] or not r['format'] or not r['mip_count']))
+          assert len(rows) == 4211, len(rows)
+          assert sum(int(r['source_size'] or 0) for r in rows) == 4850853697
+          assert sum(1 for r in rows if r['romfs_absolute_offset'] not in ('', '-1')) == 17
+          assert hashlib.sha256(data).hexdigest() == '2f99c2fb73171083e297f34f45d13310770be3febcbb3c816cf17e79c97ed6a3'
           PYEOF
       - name: classic shader build
         run: |
@@ -177,6 +195,10 @@ jobs:
           ids=[n for n in names if n.endswith('/romfs.id')]; print('romfs.id',ids); assert ids, 'romfs.id missing'
           mans=[n for n in names if n.endswith('/dm/texture_manifest.tsv')]; print('texture_manifest',mans); assert mans, 'dm/texture_manifest.tsv missing: gate fails'
           print('texture_manifest lines', z.read(mans[0]).count(b'\n'))
+          assert z.read(mans[0]).count(b'\n') == 4212
+          bmans=[n for n in names if n.endswith('/dm/bundle_manifest.tsv')]; print('bundle_manifest',bmans); assert bmans, 'dm/bundle_manifest.tsv missing: coverage gate fails'
+          print('bundle_manifest lines', z.read(bmans[0]).count(b'\n'))
+          assert z.read(bmans[0]).count(b'\n') == 1429
           print(z.read(ids[0]).decode())
           pl = [n for n in names if n.count('/')==2 and n.endswith('/Info.plist')][0]
           info = plistlib.loads(z.read(pl))
@@ -189,6 +211,13 @@ jobs:
                     b'[peak] t=', b'[peak-spike]', b'[peak-black]', b'[peak-input]',
                     b'[peak-heart]', b'[peak-pressure]', b'[peak-crumb]', b'bake-v4',
                     b'[texcache]', b'[peak-watch]', b'texture_manifest.tsv',
+                    b'[peak-coverage]', b'category=textures total=4211', b'category=bundles total=1408',
+                    b'category=shaders total=4409', b'category=pairs_canonical total=4354',
+                    b'category=compute total=56', b'category=warm_seed total=229',
+                    b'category=scenes total=718', b'category=audio_fmod_bank total=79',
+                    b'category=video total=20', b'category=meshes total=254',
+                    b'warm-only-not-prebuilt', b'dm_coverage_missing.tsv', b'bundle_manifest.tsv',
+                    b'verdict=', b'gameplay_gate=held-until-verified',
                     b'dm_texcache_checkpoint.tsv', b'DM_TEXCACHE_CAP_MB',
                     b'checkpoint persisted', b'fragment/vertex-less',
                     b'ATK', b'JUMP', b'HEAL', b'MENU', b'Cloud saves'):

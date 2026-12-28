@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 14
+OVERLAY_VERSION = 15
 
 
 def say(message):
@@ -76,7 +76,11 @@ def classic_engine(cache):
             hook = ('\nif [ -f "$GD/texture_manifest.tsv" ]; then\n'
                     '  MAPS+=("$P/dm/texture_manifest.tsv=$GD/texture_manifest.tsv")\n'
                     '  t "texture manifest packed: $(wc -l < "$GD/texture_manifest.tsv") lines"\n'
-                    'else t "[RED] no texture manifest in profile: texture build gate will fail"; fi\n')
+                    'else t "[RED] no texture manifest in profile: texture build gate will fail"; fi\n'
+                    'if [ -f "$GD/bundle_manifest.tsv" ]; then\n'
+                    '  MAPS+=("$P/dm/bundle_manifest.tsv=$GD/bundle_manifest.tsv")\n'
+                    '  t "bundle manifest packed: $(wc -l < "$GD/bundle_manifest.tsv") lines"\n'
+                    'else t "[RED] no bundle manifest in profile: coverage gate will fail"; fi\n')
             hook += '\nif [ -n "${TONTON_SHARED_HOOK:-}" ]; then\n' + (
                 '  "${TONTON_SHARED_PYTHON}" "$TONTON_SHARED_HOOK" build-framework'
                 ' "$IOS_SOURCE/../.." "$PATCHED" "$W" "$GAME" "$DM_IOS_DEPLOYMENT_TARGET"'

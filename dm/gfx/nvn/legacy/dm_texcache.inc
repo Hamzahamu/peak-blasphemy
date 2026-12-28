@@ -34,10 +34,17 @@
 // header+size after a completed build, logged as such). No format
 // conversion anywhere: in particular no ASTC conversion of RGBA sprites.
 //
-// Page-warm: after the texture build, every distinct bundle in the
-// manifest is read once bit by bit so romfs pages enter the OS cache.
-// Counted and logged as warm, not build (scenes/audio/video are not
-// pre-decompressed host-side; audit §7.3/§7.5/§12).
+// Page-warm + coverage (Hamza order 2026-12-28): after the texture
+// build, EVERY romfs file in bundle_manifest.tsv (1,428 files, 1,408
+// bundles: scene 718, FMOD bank 79, video 20, font 1, other bundle
+// 590, metadata/catalog 8, non-bundle other 12) is read once bit by
+// bit so romfs pages enter the OS cache, counted per category for
+// the [peak-coverage] verifier in dm_bake.inc. Counted and logged as
+// warm, not build: scenes/audio/video/meshes are NOT pre-decompressed
+// host-side (guest-visible UnityFS/FMOD/VideoToolbox ownership;
+// audit §7.3/§7.5/§12) and coverage says so plainly, never faked.
+// Missing/failed/skipped items go to Documents/dm_coverage_missing.tsv
+// (full list) with capped first-failure log lines.
 //
 // Resident cap: only textures PROVEN cache-backed are evictable. Proof at
 // ordinary-texture creation: the guest texture's deswizzled linear bytes
@@ -66,8 +73,20 @@ __asm__(".linker_option \"-lcompression\"");   // libcompression (LZFSE), same s
 #define DM_TEXCACHE_BATCH_ROWS 64
 #define DM_TEXCACHE_MAX_SOURCE (64ull << 20)
 
+// Coverage categories (bundle_manifest.tsv category column order).
+enum { DM_COV_SCENE, DM_COV_AUDIO, DM_COV_VIDEO, DM_COV_FONT,
+       DM_COV_OTHER_BUNDLE, DM_COV_METADATA, DM_COV_NONBUNDLE, DM_COV_NCAT };
+static const char *dm_cov_cat_name(int c) {
+    static const char *names[DM_COV_NCAT] = { "scene", "audio_fmod_bank",
+        "video", "font", "other_bundle", "metadata_catalog", "nonbundle_other" };
+    return (c >= 0 && c < DM_COV_NCAT) ? names[c] : "unknown";
+}
 typedef struct {
     uint64_t manifest_present, manifest_rows, manifest_bundles;
+    uint64_t bundle_manifest_present, bundle_rows, bundle_total;
+    uint64_t cat_total[DM_COV_NCAT], cat_warm_done[DM_COV_NCAT],
+             cat_warm_failed[DM_COV_NCAT];
+    uint64_t ckpt_complete, missing_listed;
     uint64_t build_total, build_done, built, duplicate, skipped_unknown,
              skipped_nosource, failed, resume_verified, resume_header_only;
     uint64_t source_bytes, cache_bytes_written, batches, fsyncs;
@@ -252,6 +271,69 @@ static void dm_texcache_counts(uint32_t *rows, uint32_t *bundles) {
     pthread_mutex_lock(&g_tc_mu);
     if (dm_texcache_enabled()) dm_tc_parse_manifest();
     *rows = g_tc_nrows; *bundles = g_tc_nbundles;
+    pthread_mutex_unlock(&g_tc_mu);
+}
+
+// ---- whole-game bundle/file manifest (coverage + page-warm) ----
+typedef struct { int64_t off, size; int cat, is_bundle; char *path; } dm_cov_row;
+static dm_cov_row *g_cov_rows;
+static uint32_t g_cov_nrows;
+static int g_cov_state;   // 0 unparsed, 1 parsed, -1 missing/unreadable
+static int dm_cov_parse_bundle_manifest(void) {   // caller holds g_tc_mu
+    if (g_cov_state) return g_cov_state > 0;
+    g_cov_state = -1;
+    NSString *path = g_shmap_path
+        ? [g_shmap_path.stringByDeletingLastPathComponent
+              stringByAppendingPathComponent:@"bundle_manifest.tsv"] : nil;
+    NSString *txt = path ? [NSString stringWithContentsOfFile:path
+                                                     encoding:NSUTF8StringEncoding error:nil] : nil;
+    if (!txt) {
+        MLOG("[RED] [peak-coverage] bundle manifest missing at %s: whole-game coverage unproven, gate fails",
+             path.UTF8String ?: "(no shader map path)");
+        return 0;
+    }
+    uint32_t cap = 0;
+    for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
+        if (!line.length || [line hasPrefix:@"path\t"]) continue;
+        NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
+        if (f.count < 5) continue;
+        int cat = -1;
+        for (int c = 0; c < DM_COV_NCAT; c++)
+            if (!strcmp(f[3].UTF8String ?: "", dm_cov_cat_name(c))) cat = c;
+        if (cat < 0) continue;
+        if (g_cov_nrows == cap) {
+            cap = cap ? cap * 2 : 1024;
+            g_cov_rows = realloc(g_cov_rows, cap * sizeof *g_cov_rows);
+            if (!g_cov_rows) { g_cov_nrows = 0; return 0; }
+        }
+        dm_cov_row *r = &g_cov_rows[g_cov_nrows++];
+        r->off = f[1].longLongValue; r->size = f[2].longLongValue;
+        r->cat = cat; r->is_bundle = f[4].intValue;
+        r->path = strdup(f[0].UTF8String ?: "?");
+        g_tc_stats.cat_total[cat]++;
+        if (r->is_bundle) g_tc_stats.bundle_total++;
+    }
+    g_tc_stats.bundle_manifest_present = 1;
+    g_tc_stats.bundle_rows = g_cov_nrows;
+    g_cov_state = 1;
+    MLOG("[peak-coverage] bundle manifest rows=%u bundles=%llu scene=%llu audio_fmod_bank=%llu "
+         "video=%llu font=%llu other_bundle=%llu metadata_catalog=%llu nonbundle_other=%llu path=%s",
+         g_cov_nrows, (unsigned long long)g_tc_stats.bundle_total,
+         (unsigned long long)g_tc_stats.cat_total[DM_COV_SCENE],
+         (unsigned long long)g_tc_stats.cat_total[DM_COV_AUDIO],
+         (unsigned long long)g_tc_stats.cat_total[DM_COV_VIDEO],
+         (unsigned long long)g_tc_stats.cat_total[DM_COV_FONT],
+         (unsigned long long)g_tc_stats.cat_total[DM_COV_OTHER_BUNDLE],
+         (unsigned long long)g_tc_stats.cat_total[DM_COV_METADATA],
+         (unsigned long long)g_tc_stats.cat_total[DM_COV_NONBUNDLE],
+         path.UTF8String);
+    return 1;
+}
+static void dm_texcache_warm_counts(uint32_t *rows, uint32_t *warm_total) {
+    pthread_mutex_lock(&g_tc_mu);
+    if (dm_texcache_enabled()) { dm_tc_parse_manifest(); dm_cov_parse_bundle_manifest(); }
+    *rows = g_tc_nrows;
+    *warm_total = g_cov_nrows ? g_cov_nrows : g_tc_nbundles;
     pthread_mutex_unlock(&g_tc_mu);
 }
 
@@ -512,14 +594,17 @@ static void dm_texcache_build_and_warm(void) {
     dm_tc_ram("texcache-before");
     pthread_mutex_lock(&g_tc_mu);
     int have_manifest = dm_tc_parse_manifest();
+    int have_bundles = dm_cov_parse_bundle_manifest();
     pthread_mutex_unlock(&g_tc_mu);
+    (void)have_bundles;   // missing bundle manifest: coverage verdict fails honestly below
     NSString *docs = dm_tc_docs_dir(), *dir = dm_tc_cache_dir();
     const char *romfs = getenv("DM_ROMFS");
     if (!have_manifest || !docs || !dir || !romfs) {
         MLOG("[RED] [texcache] build cannot run manifest=%d docs=%d romfs=%s: counted failed, game continues uncached",
              have_manifest, docs != nil, romfs ?: "(unset)");
         g_tc_stats.failed += g_tc_nrows;
-        for (uint32_t i = 0; i < g_tc_nrows + g_tc_nbundles; i++) dm_tc_prepare_tick(1);
+        uint32_t warm_n = g_cov_nrows ? g_cov_nrows : g_tc_nbundles;
+        for (uint32_t i = 0; i < g_tc_nrows + warm_n; i++) dm_tc_prepare_tick(1);
         return;
     }
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -563,6 +648,11 @@ static void dm_texcache_build_and_warm(void) {
         if (!ckpt) MLOG("[RED] [texcache] checkpoint unavailable at %s: build runs but cannot resume",
                         ckpt_path.UTF8String);
     }
+    g_tc_stats.ckpt_complete = ckpt_complete ? 1 : 0;
+    NSString *missing_path = [docs stringByAppendingPathComponent:@"dm_coverage_missing.tsv"];
+    FILE *missing = fopen(missing_path.fileSystemRepresentation, "w");
+    if (missing) fprintf(missing, "category\titem\tresult\treason\n");
+    else MLOG("[RED] [peak-coverage] cannot write missing list at %s", missing_path.UTF8String);
     g_tc_stats.build_total = g_tc_nrows;
     NSMutableSet<NSString *> *built_sha = [NSMutableSet set];
     uint32_t i = 0;
@@ -637,6 +727,12 @@ static void dm_texcache_build_and_warm(void) {
                         }
                     }
                 }
+                if (result != 0 && missing) {
+                    fprintf(missing, "textures\trow=%u sha=%s %dx%d format=%d kind=%s\t%s\t%s\n",
+                            i - 1, r->sha, r->w, r->h, r->format, r->kind,
+                            result == 1 ? "failed" : "skipped", reason ?: "?");
+                    g_tc_stats.missing_listed++;
+                }
                 if (result == 1 && fail_logged++ < 8)
                     MLOG("[texcache] first-failure row=%u %dx%d format=%d kind=%s reason=%s",
                          i - 1, r->w, r->h, r->format, r->kind, reason ?: "?");
@@ -681,15 +777,23 @@ static void dm_texcache_build_and_warm(void) {
                 (unsigned long long)g_tc_stats.resume_verified);
         fflush(ckpt); fsync(fileno(ckpt)); fclose(ckpt); g_tc_stats.fsyncs++;
     }
-    // Page-warm pass over bundles: honest warm, not build.
-    g_tc_stats.warm_total = g_tc_nbundles;
+    // Page-warm pass over EVERY romfs file (bundle manifest), counted
+    // per coverage category: honest warm, not build. Fallback to the
+    // texture-bundle list only if the bundle manifest is missing
+    // (coverage verdict then fails; game still proceeds).
+    uint32_t warm_rows = g_cov_nrows ? g_cov_nrows : g_tc_nbundles;
+    g_tc_stats.warm_total = warm_rows;
     uint32_t bi = 0;
+    unsigned warm_fail_logged = 0;
     uint8_t *warm_buf = malloc(1 << 20);
-    while (bi < g_tc_nbundles) {
+    while (bi < warm_rows) {
         uint64_t batch_t0 = bp_now(), batch_bytes = 0;
         uint32_t batch_n = 0;
-        while (bi < g_tc_nbundles && batch_bytes < DM_TEXCACHE_BATCH_BYTES) {
-            int64_t off = g_tc_bundles[bi].off, size = g_tc_bundles[bi].size;
+        while (bi < warm_rows && batch_bytes < DM_TEXCACHE_BATCH_BYTES) {
+            int64_t off = g_cov_nrows ? g_cov_rows[bi].off : g_tc_bundles[bi].off;
+            int64_t size = g_cov_nrows ? g_cov_rows[bi].size : g_tc_bundles[bi].size;
+            int cat = g_cov_nrows ? g_cov_rows[bi].cat : -1;
+            const char *wpath = g_cov_nrows ? g_cov_rows[bi].path : "(texture-bundle)";
             bi++; batch_n++;
             int ok = romfs_is_file && warm_buf;
             int64_t done = 0;
@@ -698,12 +802,20 @@ static void dm_texcache_build_and_warm(void) {
                 if (dm_tc_pread_full(romfs_fd, warm_buf, chunk, off + done)) ok = 0;
                 else done += (int64_t)chunk;
             }
-            if (ok) { g_tc_stats.warm_done++; g_tc_stats.warm_bytes += (uint64_t)size; }
-            else g_tc_stats.warm_failed++;
+            if (ok) { g_tc_stats.warm_done++; g_tc_stats.warm_bytes += (uint64_t)size;
+                      if (cat >= 0) g_tc_stats.cat_warm_done[cat]++; }
+            else { g_tc_stats.warm_failed++;
+                   if (cat >= 0) g_tc_stats.cat_warm_failed[cat]++;
+                   if (missing) { fprintf(missing, "%s\t%s\tfailed\tpage-warm-read\n",
+                                          dm_cov_cat_name(cat), wpath);
+                                  g_tc_stats.missing_listed++; }
+                   if (warm_fail_logged++ < 8)
+                       MLOG("[peak-coverage] warm first-failure category=%s item=%s reason=page-warm-read",
+                            dm_cov_cat_name(cat), wpath); }
             batch_bytes += (uint64_t)size;
-            dm_tc_prepare_tick(0);
+            dm_tc_prepare_tick(ok ? 0 : 1);
         }
-        MLOG("[texcache] warm batch bundles done=%llu/%llu failed=%llu warm_bytes=%lluMB "
+        MLOG("[texcache] warm batch files done=%llu/%llu failed=%llu warm_bytes=%lluMB "
              "batch_bundles=%u batch_ms=%.1f (page-cache warm only, not a build)",
              (unsigned long long)g_tc_stats.warm_done,
              (unsigned long long)g_tc_stats.warm_total,
@@ -713,6 +825,7 @@ static void dm_texcache_build_and_warm(void) {
         dm_tc_ram("warm-batch");
     }
     free(warm_buf);
+    if (missing) { fflush(missing); fsync(fileno(missing)); fclose(missing); }
     if (romfs_fd >= 0) close(romfs_fd);
     free(g_tc_blocks); g_tc_blocks = NULL; g_tc_nblocks = 0; g_tc_blocks_bundle = -1;
     free(g_tc_dec_block); g_tc_dec_block = NULL;
