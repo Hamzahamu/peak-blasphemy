@@ -26,6 +26,7 @@ static NSString *const pk_name[PK_N] = { @"ATK", @"JUMP", @"HEAL", @"USE",
 // Input counters read by the [peak] log line in the renderer (weak extern
 // there, so non-iOS builds without DmGamepad still link).
 volatile uint64_t dm_peak_input_samples, dm_peak_input_presses, dm_peak_cam_drags;
+__attribute__((weak)) extern void dm_peak_crumb(const char *, ...);
 
 static CAShapeLayer *pk_key[PK_N], *pk_lab_bg;
 static CATextLayer *pk_lab[PK_N];
@@ -234,6 +235,7 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
             if (pressed & (1ull << pk_bit[i])) {
                 char buf[64]; snprintf(buf, sizeof buf, "press %s", pk_name[i].UTF8String);
                 pk_btn_bits = btn; [self pkInputLog:buf];
+                if (&dm_peak_crumb) dm_peak_crumb("input %s", buf);
             }
     }
     pk_btn_bits = btn; pk_dpad_bits = dpad;

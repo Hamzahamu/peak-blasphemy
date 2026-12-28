@@ -71,9 +71,9 @@ static void dm_bake_ram(const char *tag, unsigned long long frame) {
 #if TARGET_OS_IPHONE
     avail = (unsigned long long)(os_proc_available_memory() >> 20);
 #endif
-    MLOG("[bake] ram %s frame=%llu phys_footprint=%lluMB avail=%lluMB gpu_alloc=%lluMB "
+    MLOG("[bake] ram %s t=%.3fs frame=%llu phys_footprint=%lluMB avail=%lluMB gpu_alloc=%lluMB "
          "archive loaded=%d hits=%llu misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d disabled=%d",
-         tag, frame, (unsigned long long)(dm_bake_footprint() >> 20), avail,
+         tag, (bp_now() - g_bp_t0) / 1e9, frame, (unsigned long long)(dm_bake_footprint() >> 20), avail,
          (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
          cs.loaded, cs.hits, cs.misses, cs.bypassed, cs.added, cs.saved,
          cs.write_failed, cs.disabled);
@@ -110,7 +110,7 @@ static NSString *dm_bake_digest(NSData *data) {
 static NSString *dm_bake_identity(NSString *pairs_path) {
     char osbuild[128] = {0}; size_t size = sizeof osbuild;
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
-    NSString *raw = [NSString stringWithFormat:@"bake-v2\t%s\t%s\t%llu\t%s\t%@\t%@",
+    NSString *raw = [NSString stringWithFormat:@"bake-v3\t%s\t%s\t%llu\t%s\t%@\t%@",
         DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
         (unsigned long long)g_dev.registryID, osbuild,
         dm_bake_digest([NSData dataWithContentsOfFile:g_shmap_path]),
@@ -124,6 +124,7 @@ typedef struct {
     pthread_mutex_t mu;
     _Atomic uint32_t built, failed, skipped, finished;
     _Atomic uint32_t sh_ok, sh_fail, sh_skip, can_ok, can_fail, can_skip;
+    _Atomic uint32_t invalid, compute_ok, compute_fail;
     _Atomic uint32_t fail_logged;
     uint32_t since_sync;
     uint64_t t0;
@@ -132,7 +133,9 @@ typedef struct {
 // One finished item: counters, checkpoint append (fsync every 64), the
 // shared prepare counters the progress screen reads, periodic RAM/flush.
 static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString *why) {
-    // result: 0 built, 1 failed, 2 skipped (checkpoint-verified)
+    // result: 0 built, 1 failed, 2 skipped (checkpoint-verified),
+    // 3 skipped-invalid (stage proof failed; never checkpointed, never
+    // archived, re-evaluated cheaply next launch)
     int canonical = [item hasPrefix:@"P:"];
     if (result == 0) { atomic_fetch_add(&c->built, 1);
         atomic_fetch_add(canonical ? &c->can_ok : &c->sh_ok, 1); }
@@ -142,10 +145,14 @@ static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString 
             MLOG("[bake] first-failure %s: %s", item.UTF8String,
                  (why ?: @"unknown").UTF8String); }
     else { atomic_fetch_add(&c->skipped, 1); atomic_fetch_add(&g_prepare_skipped, 1);
-        atomic_fetch_add(canonical ? &c->can_skip : &c->sh_skip, 1); }
+        atomic_fetch_add(canonical ? &c->can_skip : &c->sh_skip, 1);
+        if (result == 3) { atomic_fetch_add(&c->invalid, 1);
+            if (atomic_fetch_add(&c->fail_logged, 1) < 8)
+                MLOG("[bake] first-invalid %s: %s", item.UTF8String,
+                     (why ?: @"unknown").UTF8String); } }
     uint32_t done = atomic_fetch_add(&g_prepare_done, 1) + 1;
     uint32_t fin = atomic_fetch_add(&c->finished, 1) + 1;
-    if (result != 2 && c->file) {
+    if (result != 2 && result != 3 && c->file) {
         pthread_mutex_lock(&c->mu);
         NSString *line = result == 0
             ? [NSString stringWithFormat:@"ok\t%@\n", item]
@@ -232,6 +239,12 @@ static void dm_bake_run(void) {
     uint32_t total = (uint32_t)(keys.count + pairs.count * 2);
     atomic_fetch_add(&g_prepare_total, total);
     if (atomic_load(&g_prepare_frontend)) atomic_store(&g_prepare_state, NVN_PREP_WORKING);
+    { unsigned census[7] = {0};
+      for (NSString *key in keys) { int st = stage_of(g_shmap[key]);
+          census[st >= 0 && st <= 5 ? st : 6]++; }
+      MLOG("[bake] shader stages vertex=%u pixel=%u hull=%u domain=%u compute=%u other=%u "
+           "(compute pipelines are baked; geometry/other has no Metal pipeline and is skipped, not failed)",
+           census[0], census[1], census[3], census[4], census[5], census[6]); }
     MLOG("[bake] whole-set enumeration: %lu shaders from shader_map.tsv + %lu pairs x2 depth entries "
          "= %u items (exact draw descriptors are not enumerable from bundled data; "
          "recorded exact rows bake through the warm list)", (unsigned long)keys.count,
@@ -289,12 +302,30 @@ static void dm_bake_run(void) {
                         int recorded = dm_bake_checkpointed(ctxp, item);
                         if (recorded) { dm_bake_finish(ctxp, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
                         int stage = stage_of(g_shmap[key]);
-                        NvShader *sh = stage >= 0
-                            ? shader_load([key stringByAppendingString:@"_b"], stage) : nil;
+                        if (stage < 0) {   // geometry etc: no Metal pipeline exists to bake
+                            dm_bake_finish(ctxp, item, 3,
+                                [NSString stringWithFormat:@"stage %@ has no Metal pipeline; skipped honestly",
+                                 g_shmap[key] ?: @"missing"]);
+                            continue;
+                        }
+                        NvShader *sh = shader_load([key stringByAppendingString:@"_b"], stage);
                         if (!sh || !sh->fn) {
                             dm_bake_finish(ctxp, item, 1,
                                 [NSString stringWithFormat:@"shader_load stage=%d", stage]);
                             continue;
+                        }
+                        if (stage == 5) {   // compute: bake the pipeline, not just the function
+                            NSError *ce = nil;
+                            id<MTLComputePipelineState> cps =
+                                nvn_cached_compute(g_dev, sh->fn, &ce);
+                            if (!cps) {
+                                atomic_fetch_add(&ctxp->compute_fail, 1);
+                                dm_bake_finish(ctxp, item, 1,
+                                    [NSString stringWithFormat:@"compute pipeline: %@",
+                                     ce.localizedDescription ?: @"rejected"]);
+                                continue;
+                            }
+                            atomic_fetch_add(&ctxp->compute_ok, 1);
                         }
                         if (stage == 0 || [cover_fs containsObject:key]) {
                             // Batch release: never hold the whole set in RAM
@@ -335,6 +366,18 @@ static void dm_bake_run(void) {
                                           pair[0], pair[1], depth_z];
                         int recorded = dm_bake_checkpointed(ctxp, item);
                         if (recorded) { dm_bake_finish(ctxp, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
+                        // Stage-validate both members: a fragment-less or
+                        // wrong-stage pair must never enter the archive
+                        // (test1: serialize died on 'expecting fragment
+                        // stage in pipeline no. 99', poisoning persistence).
+                        int vs_stage = stage_of(g_shmap[pair[0]] ?: @"missing");
+                        int fs_stage = stage_of(g_shmap[pair[1]] ?: @"missing");
+                        if (vs_stage != 0 || fs_stage != 1) {
+                            dm_bake_finish(ctxp, item, 3,
+                                [NSString stringWithFormat:@"pair stages vs=%@ fs=%@ (need vertex/pixel); not built, not archived",
+                                 g_shmap[pair[0]] ?: @"missing", g_shmap[pair[1]] ?: @"missing"]);
+                            continue;
+                        }
                         pthread_mutex_lock(&keep_mu);
                         NvShader *vs = keep[pair[0]], *fs = keep[pair[1]];
                         pthread_mutex_unlock(&keep_mu);
@@ -372,6 +415,11 @@ static void dm_bake_run(void) {
                             }
                         } else {
                             MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
+                            if (d && (!d.vertexFunction || !d.fragmentFunction)) {
+                                dm_bake_finish(ctxp, item, 3,
+                                    @"descriptor fragment/vertex function missing; not archived");
+                                continue;
+                            }
                             id<MTLFunction> fz = d ? dm_bake_fn_z(pair[0], fnz, &keep_mu) : nil;
                             if (d && fz) {
                                 d.vertexFunction = fz;
@@ -418,16 +466,36 @@ static void dm_bake_run(void) {
         @try { [ctxp->file synchronizeFile]; [ctxp->file closeFile]; } @catch (NSException *e) {}
     }
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
-    MLOG("[bake] done total=%u shaders ok=%u failed=%u skipped=%u "
-         "canonical ok=%u failed=%u skipped=%u (checkpoint/archive) "
+    MLOG("[bake] done t=%.3fs total=%u shaders ok=%u failed=%u skipped=%u "
+         "canonical ok=%u failed=%u skipped=%u invalid=%u compute ok=%u failed=%u (checkpoint/archive) "
          "released %lu bake shaders, resident shader cache=%lu c1_alloc=%lluMB "
-         "archive hits=%llu misses=%llu added=%llu saved=%llu %.1fs",
+         "archive hits=%llu misses=%llu added=%llu saved=%llu write_failed=%d disabled=%d %.1fs",
+         (bp_now() - g_bp_t0) / 1e9,
          total, atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_fail),
          atomic_load(&ctxp->sh_skip), atomic_load(&ctxp->can_ok),
-         atomic_load(&ctxp->can_fail), atomic_load(&ctxp->can_skip), kept,
+         atomic_load(&ctxp->can_fail), atomic_load(&ctxp->can_skip),
+         atomic_load(&ctxp->invalid), atomic_load(&ctxp->compute_ok),
+         atomic_load(&ctxp->compute_fail), kept,
          (unsigned long)(g_shcache ? g_shcache.count : 0),
          (unsigned long long)(g_c1_alloc_bytes >> 20),
-         cs.hits, cs.misses, cs.added, cs.saved, (bp_now() - t0) / 1e9);
+         cs.hits, cs.misses, cs.added, cs.saved, cs.write_failed, cs.disabled,
+         (bp_now() - t0) / 1e9);
+    // Checkpoint ok must mean persisted. If the archive did not save
+    // everything added this run, invalidate the checkpoint (beside the
+    // save, never inside it) so the next launch rebakes instead of
+    // skipping in ~2s while pipelines compile on demand (test1 defect).
+    if (path && !cs.disabled && (cs.write_failed || cs.saved < cs.added)) {
+        NSString *invalid = [path stringByAppendingString:@".invalid"];
+        [NSFileManager.defaultManager removeItemAtPath:invalid error:nil];
+        BOOL moved = [NSFileManager.defaultManager moveItemAtPath:path toPath:invalid error:nil];
+        MLOG("[RED] [bake] archive not fully persisted (added=%llu saved=%llu write_failed=%d): "
+             "checkpoint %s, next launch rebakes the whole set; saves untouched",
+             cs.added, cs.saved, cs.write_failed,
+             moved ? "invalidated" : "could not be invalidated");
+    } else if (path && !cs.disabled) {
+        MLOG("[bake] checkpoint persisted: archive saved=%llu added=%llu write_failed=0; "
+             "next launch skip is honest", cs.saved, cs.added);
+    }
     dm_bake_ram("after", 0);
 }
 

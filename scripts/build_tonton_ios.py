@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 12
+OVERLAY_VERSION = 13
 
 
 def say(message):
@@ -274,6 +274,104 @@ def classic_engine(cache):
                     '                    g_rc_skip = would_skip && !rc_always_draw();\n'
                     '                    dm_peak_cond_note(would_skip, known);\n'
                     '                    PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass,')
+            # ---- peak blasphemy fix build (Hamza iPhone 11 test1,
+            # 2026-12-28): archive persistence poisoned by a fragment-less
+            # pipeline (saved=97 of added=841, write_failed permanent),
+            # checkpoint ok without persistence, crash exiting the
+            # starting cave at footprint 2343MB/avail ~41MB with no
+            # CRASH line (jetsam signature, not proven). Fixes, each
+            # guarded so the working game path is unchanged:
+            #  - fragment/vertex-less render descriptors (depth-only
+            #    warm rows, TF) are never archived; they still build
+            #    and draw exactly as before, just unarchived.
+            #  - a serialize failure resets the in-memory archive
+            #    (previous file retained) instead of permanently
+            #    disabling persistence; write_failed stays set for the
+            #    process so dm_bake invalidates its checkpoint and the
+            #    next launch rebakes honestly. CACHE_ABI bump abandons
+            #    the poisoned archive on device.
+            #  - warm first-failure reasons logged (87/229 failed in
+            #    test1 with no reasons).
+            #  - uncaught-exception + memory-warning handlers in
+            #    main.m (log + breadcrumb dump + ghost/deferred purge
+            #    in dm_peak_log.inc). Log generations already exist in
+            #    classic main.m (Logs/previous-1..4 + crash archive).
+            pcache = 'dm/gfx/nvn/nvn_pipeline_cache.m'
+            replace(pcache, '#define CACHE_ABI "nvn-ios17-pso-8"',
+                    '#define CACHE_ABI "nvn-ios17-pso-9"   // pso-9: fragment-less never archived, serialize failure resets (test1 poison)')
+            replace(pcache, 'static id<MTLBinaryArchive> archive;',
+                    'static id<MTLBinaryArchive> archive;\n'
+                    'static id<MTLDevice> cache_device;   // for archive reset after a serialize failure\n'
+                    'static int flush_failures, fragmentless_logged;')
+            replace(pcache, '    if (initialized) return;\n    initialized = 1;',
+                    '    if (initialized) return;\n    initialized = 1; cache_device = device;')
+            replace(pcache, '    if (save_scheduled || !archive || stats.write_failed) return;',
+                    '    if (save_scheduled || !archive) return;   // write_failed no longer poisons later saves (archive was reset)')
+            replace(pcache,
+                    '    BOOL eligible = archive && can_archive(desc.vertexFunction) && can_archive(desc.fragmentFunction);',
+                    '    BOOL eligible = archive && desc.vertexFunction && desc.fragmentFunction && can_archive(desc.vertexFunction) && can_archive(desc.fragmentFunction);\n'
+                    '    if (archive && (!desc.vertexFunction || !desc.fragmentFunction) && fragmentless_logged < 4) {\n'
+                    '        fragmentless_logged++;\n'
+                    '        PCLOG("fragment/vertex-less render descriptor not archived (depth-only/TF): vertex=%d fragment=%d rasterization=%d", !!desc.vertexFunction, !!desc.fragmentFunction, (int)desc.rasterizationEnabled);\n'
+                    '    }')
+            replace(pcache,
+                    '        if (!archive || stats.added == stats.saved || stats.write_failed) { pthread_mutex_unlock(&cache_mu); return; }',
+                    '        if (!archive || stats.added == stats.saved) { pthread_mutex_unlock(&cache_mu); return; }')
+            replace(pcache,
+                    '            PCLOG("saved added=%llu hits=%llu misses=%llu bypassed=%llu bytes=%llu", stats.saved, stats.hits, stats.misses, stats.bypassed, [attr fileSize]);',
+                    '            PCLOG("saved added=%llu hits=%llu misses=%llu bypassed=%llu bytes=%llu flush_failures=%d%s", stats.saved, stats.hits, stats.misses, stats.bypassed, [attr fileSize], flush_failures, flush_failures ? " (recovered after reset)" : "");')
+            replace(pcache,
+                    '        } else { stats.write_failed = 1; PCLOG("persistence failed; previous archive retained: %s", error ? error.localizedDescription.UTF8String : "space/size/atomic write check"); }',
+                    '        } else {\n'
+                    '            // Never poison persistence for the whole process:\n'
+                    '            // keep the previous archive file, reset the\n'
+                    '            // in-memory archive so later pipelines persist.\n'
+                    '            // write_failed stays set this process so the bake\n'
+                    '            // checkpoint is invalidated and rebaked next launch.\n'
+                    '            stats.write_failed = 1; flush_failures++;\n'
+                    '            PCLOG("persistence failed (#%d); previous archive file retained, in-memory archive reset so later pipelines can persist: %s", flush_failures, error ? error.localizedDescription.UTF8String : "space/size/atomic write check");\n'
+                    '            NSError *reset_error = nil;\n'
+                    '            archive = cache_device ? [cache_device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&reset_error] : nil;\n'
+                    '            stats.added = 0; stats.saved = 0; stats.loaded = 0;\n'
+                    '            if (!archive) { stats.disabled = 1; PCLOG("archive reset failed, persistence disabled: %s", reset_error.localizedDescription.UTF8String); }\n'
+                    '        }')
+            replace(legacy_renderer,
+                    '        for (NSString *line in rows) {\n'
+                    '            prepare_foreground_wait();\n'
+                    '            @autoreleasepool {\n'
+                    '                int result = warm_row(line, dict);\n'
+                    '                if (result == 1) atomic_fetch_add(&g_prepare_failed, 1);',
+                    '        int warm_fail_logged = 0;   // peak: first warm failure reasons (test1: 87 failed, none logged)\n'
+                    '        for (NSString *line in rows) {\n'
+                    '            prepare_foreground_wait();\n'
+                    '            @autoreleasepool {\n'
+                    '                int result = warm_row(line, dict);\n'
+                    '                if (result == 1) { atomic_fetch_add(&g_prepare_failed, 1);\n'
+                    '                    if (warm_fail_logged++ < 8) MLOG("[bake] warm first-failure: %.100s", line.UTF8String); }')
+            replace('dm/ios/Sources/main.m', 'static int boot_env(void) {',
+                    '#include <os/proc.h>\n'
+                    '__attribute__((weak)) extern void dm_peak_breadcrumb_dump(const char *);\n'
+                    '__attribute__((weak)) extern void dm_peak_memory_warning(void);\n'
+                    'static void dm_peak_exception_handler(NSException *e) {\n'
+                    '    fprintf(stderr, "[peak-crash] uncaught exception %s: %s\\n", e.name.UTF8String ?: "-", e.reason.UTF8String ?: "-");\n'
+                    '    for (NSString *frame in e.callStackSymbols) fprintf(stderr, "[peak-crash] %s\\n", frame.UTF8String);\n'
+                    '    if (&dm_peak_breadcrumb_dump) dm_peak_breadcrumb_dump("exception");\n'
+                    '    fflush(stderr); fsync(fileno(stderr));\n'
+                    '}\n'
+                    'static void dm_peak_install_handlers(void) {\n'
+                    '    NSSetUncaughtExceptionHandler(dm_peak_exception_handler);\n'
+                    '    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) {\n'
+                    '        fprintf(stderr, "[peak-pressure] memory warning avail=%lluMB\\n", (unsigned long long)(os_proc_available_memory() >> 20));\n'
+                    '        fflush(stderr);\n'
+                    '        if (&dm_peak_memory_warning) dm_peak_memory_warning();\n'
+                    '    }];\n'
+                    '    fprintf(stderr, "[peak] exception + memory-warning handlers installed\\n");\n'
+                    '}\n'
+                    'static int boot_env(void) {')
+            replace('dm/ios/Sources/main.m',
+                    '    if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);',
+                    '    if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
+                    '    dm_peak_install_handlers();   // peak: exception + memory-warning logging/purge')
             # primitive_id fallback entry (main0_p, built by dmsh_build below)
             replace(legacy_renderer,
                     '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u;',

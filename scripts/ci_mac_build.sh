@@ -97,7 +97,9 @@ exe = [n for n in names if n.endswith('/DmIOS')][0]
 data = z.read(exe)
 for s in (b'[bake] whole-set enumeration', b'DM_BAKE', b'dm_bake_checkpoint.tsv',
           b'phys_footprint', b'peak blasphemy touch controls on', b'DM_PEAK_TOUCH',
-          b'[peak] frame=', b'[peak-spike]', b'[peak-black]', b'[peak-input]',
+          b'[peak] t=', b'[peak-spike]', b'[peak-black]', b'[peak-input]',
+          b'[peak-heart]', b'[peak-pressure]', b'[peak-crumb]', b'bake-v3',
+          b'checkpoint persisted', b'fragment/vertex-less',
           b'ATK', b'JUMP', b'HEAL', b'MENU', b'Cloud saves'):
     print(s, s in data); assert s in data, s
 print('verify ok')

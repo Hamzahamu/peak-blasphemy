@@ -34,6 +34,58 @@ static uint64_t pk_prev_samples, pk_prev_presses, pk_prev_drags;
 static uint64_t pk_first_fail_ns, pk_first_gameplay_ns, pk_prim_fails;
 static uint64_t pk_cond_unknown;   // pk_cond_skip/draw declared at the mtl_set_frame hook
 static uint64_t pk_prev_cond_skip, pk_prev_cond_draw;
+static uint64_t pk_prev_pkg_uploads;
+static int pk_draw_regime = -1;
+
+// ---- breadcrumb ring: last 64 events, flushed on low avail / memory
+// warning / exception. Cheap: rare events only, one short mutex. ----
+#include <stdarg.h>
+#define PK_CRUMB_N 64
+static struct { uint64_t t_ns; char msg[112]; } pk_crumbs[PK_CRUMB_N];
+static unsigned pk_crumb_head;   // next slot to write
+static pthread_mutex_t pk_crumb_mu = PTHREAD_MUTEX_INITIALIZER;
+void dm_peak_crumb(const char *fmt, ...) {
+    char buf[112]; va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    pthread_mutex_lock(&pk_crumb_mu);
+    pk_crumbs[pk_crumb_head].t_ns = bp_now();
+    snprintf(pk_crumbs[pk_crumb_head].msg, sizeof pk_crumbs[0].msg, "%s", buf);
+    pk_crumb_head = (pk_crumb_head + 1) % PK_CRUMB_N;
+    pthread_mutex_unlock(&pk_crumb_mu);
+}
+static void pk_crumb_dump_locked(const char *reason, unsigned limit) {
+    fprintf(stderr, "[peak-crumb] dump reason=%s t=%.3fs\n", reason,
+            (bp_now() - g_bp_t0) / 1e9);
+    unsigned shown = 0;
+    for (unsigned i = 0; i < PK_CRUMB_N; i++) {
+        unsigned idx = (pk_crumb_head + i) % PK_CRUMB_N;
+        if (!pk_crumbs[idx].t_ns) continue;
+        if (limit && PK_CRUMB_N - i > limit && shown == 0) {
+            // skip oldest beyond limit: count valid first pass is overkill;
+            // ring is dense once wrapped, sparse only at start.
+            unsigned valid = 0;
+            for (unsigned j = 0; j < PK_CRUMB_N; j++) if (pk_crumbs[j].t_ns) valid++;
+            if (valid > limit && i < valid - limit) continue;
+        }
+        fprintf(stderr, "[peak-crumb] t=%.3fs %s\n",
+                (pk_crumbs[idx].t_ns - g_bp_t0) / 1e9, pk_crumbs[idx].msg);
+        shown++;
+    }
+    fflush(stderr);
+}
+void dm_peak_breadcrumb_dump(const char *reason) {
+    pthread_mutex_lock(&pk_crumb_mu);
+    pk_crumb_dump_locked(reason ?: "-", 0);
+    pthread_mutex_unlock(&pk_crumb_mu);
+}
+static uint64_t pk_avail_mb(void) {
+#if TARGET_OS_IPHONE
+    return (uint64_t)(os_proc_available_memory() >> 20);
+#else
+    return 0;
+#endif
+}
+static uint64_t pk_sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 
 static void dm_peak_black_note(const char *what, const char *detail) {
     if (!dm_peak_log_on()) return;
@@ -45,6 +97,7 @@ static void dm_peak_black_note(const char *what, const char *detail) {
              pk_first_gameplay_ns ? "already seen" : "not yet");
     }
     pk_prim_fails++;
+    dm_peak_crumb("pipeline failure %s %.60s", what, detail ?: "-");
 }
 // Called from OP_RENDER_COND replay (overlay hook).
 static void dm_peak_cond_note(int would_skip, int known) {
@@ -61,6 +114,63 @@ static uint64_t pk_footprint_mb(void) {
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) != KERN_SUCCESS)
         return 0;
     return info.phys_footprint >> 20;
+}
+// ---- RAM guard: purge only reclaimable caches that exist in code.
+// Ghost table (dead-serial textures, ring of NGHOST=512, oldest evicted
+// on insert in tex_put): drop all but the newest 64, same obj_drop the
+// ring eviction uses, under g_smu as tex_put does. Deferred releases:
+// defer_drain() only frees fence-completed objects, as submission
+// begin already does. No shader/texture-quality/gameplay change; the
+// shader cache and CPU decode cache have no safe purge owner here
+// (programs hold shader pointers; decode cache is upload-owner
+// serialized), so they are logged, never cleared blind.
+static uint64_t pk_last_purge_ns;
+static void dm_peak_pressure_purge(const char *reason, int force) {
+    uint64_t now = bp_now();
+    if (!force && pk_last_purge_ns && now - pk_last_purge_ns < 5000000000ull) return;
+    if (force && pk_last_purge_ns && now - pk_last_purge_ns < 2000000000ull) return;
+    pk_last_purge_ns = now;
+    uint64_t fp0 = pk_footprint_mb(), av0 = pk_avail_mb();
+    pthread_mutex_lock(&g_deferred_mu);
+    unsigned long def0 = (unsigned long)(g_deferred ? g_deferred.count : 0);
+    pthread_mutex_unlock(&g_deferred_mu);
+    unsigned purged = 0; unsigned ghost0 = 0, ghost1 = 0;
+    pthread_mutex_lock(&g_smu);
+    ghost0 = g_ghost.n;
+    for (unsigned i = 0; i + 64 < NGHOST; i++) {   // oldest first, keep newest 64
+        unsigned idx = (g_ghost_next + i) % NGHOST;
+        uint64_t serial = g_ghost_ring[idx];
+        if (!serial) continue;
+        id ev = hm_get_id(&g_ghost, &serial);
+        if (ev) obj_drop(ev);
+        hm_del_id(&g_ghost, &serial);
+        g_ghost_ring[idx] = 0; purged++;
+    }
+    if (purged) g_ser_gen++;
+    ghost1 = g_ghost.n;
+    pthread_mutex_unlock(&g_smu);
+    defer_drain();
+    pthread_mutex_lock(&g_deferred_mu);
+    unsigned long def1 = (unsigned long)(g_deferred ? g_deferred.count : 0);
+    pthread_mutex_unlock(&g_deferred_mu);
+    MLOG("[peak-pressure] t=%.3fs purge reason=%s footprint=%llu->%lluMB avail=%llu->%lluMB "
+         "ghost=%u->%u purged=%u deferred=%lu->%lu",
+         (now - g_bp_t0) / 1e9, reason, (unsigned long long)fp0,
+         (unsigned long long)pk_footprint_mb(), (unsigned long long)av0,
+         (unsigned long long)pk_avail_mb(), ghost0, ghost1, purged, def0, def1);
+    dm_peak_crumb("pressure purge %s ghost %u->%u avail %lluMB", reason,
+                  ghost0, ghost1, (unsigned long long)pk_avail_mb());
+    fflush(stderr);
+}
+void dm_peak_memory_warning(void) {
+    MLOG("[peak-pressure] t=%.3fs memory warning avail=%lluMB footprint=%lluMB gpu=%lluMB draws=%llu",
+         (bp_now() - g_bp_t0) / 1e9, (unsigned long long)pk_avail_mb(),
+         (unsigned long long)pk_footprint_mb(),
+         (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
+         (unsigned long long)g_stat_draw);
+    dm_peak_crumb("memory warning avail %lluMB", (unsigned long long)pk_avail_mb());
+    dm_peak_pressure_purge("memory-warning", 1);
+    dm_peak_breadcrumb_dump("memory-warning");
 }
 // BC/ASTC resident texture MB from the residency set (root textures
 // only, views canonicalised). Runs once per 300 frames.
@@ -101,21 +211,45 @@ static void dm_peak_log_frame(uint64_t frame) {
                 pk_spikes++;
                 if (now - pk_last_spike_log_ns >= 1000000000ull) {
                     pk_last_spike_log_ns = now;
-                    MLOG("[peak-spike] frame=%llu ft=%.1fms draws=%llu footprint=%lluMB",
+                    MLOG("[peak-spike] t=%.3fs frame=%llu ft=%.1fms draws=%llu footprint=%lluMB avail=%lluMB",
+                         (now - g_bp_t0) / 1e9,
                          (unsigned long long)frame, dt / 1e6,
                          (unsigned long long)g_stat_draw,
-                         (unsigned long long)pk_footprint_mb());
+                         (unsigned long long)pk_footprint_mb(),
+                         (unsigned long long)pk_avail_mb());
+                    dm_peak_crumb("spike frame %llu ft %.0fms avail %lluMB",
+                                  (unsigned long long)frame, dt / 1e6,
+                                  (unsigned long long)pk_avail_mb());
                 }
             }
         }
     }
     pk_last_frame_ns = now; pk_frame_seen = frame;
+    // Low-avail heartbeat: every 60 frames while avail <200MB (test1
+    // died with avail 41-43MB and no line in the final ~200 frames).
+    if (frame && frame % 60 == 0) {
+        uint64_t avail = pk_avail_mb();
+        if (avail && avail < 200) {
+            nvn_cache_status hcs; nvn_cache_snapshot(&hcs);
+            MLOG("[peak-heart] t=%.3fs frame=%llu footprint=%lluMB avail=%lluMB gpu=%lluMB "
+                 "draws=%llu archive added=%llu saved=%llu write_failed=%d",
+                 (now - g_bp_t0) / 1e9, (unsigned long long)frame,
+                 (unsigned long long)pk_footprint_mb(),
+                 (unsigned long long)avail,
+                 (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
+                 (unsigned long long)g_stat_draw, hcs.added, hcs.saved,
+                 hcs.write_failed);
+            fflush(stderr);
+            if (avail < 150) dm_peak_pressure_purge("avail<150MB", 0);
+        }
+    }
     if (!pk_first_gameplay_ns && g_stat_draw > 200) {
         pk_first_gameplay_ns = now;
         MLOG("[peak-black] first gameplay frame=%llu t=%.3fs draws=%llu first_failure=%s",
              (unsigned long long)frame, (now - g_bp_t0) / 1e9,
              (unsigned long long)g_stat_draw,
              pk_first_fail_ns ? "before gameplay" : "none yet");
+        dm_peak_crumb("first gameplay frame %llu", (unsigned long long)frame);
     }
 }
 // Per-300-frames summary (mtl_mem_stat overlay hook, before its own
@@ -137,23 +271,46 @@ static void dm_peak_log_stat(unsigned long long frame, unsigned long long rss_mb
     uint64_t samples = &dm_peak_input_samples ? dm_peak_input_samples : 0;
     uint64_t presses = &dm_peak_input_presses ? dm_peak_input_presses : 0;
     uint64_t drags = &dm_peak_cam_drags ? dm_peak_cam_drags : 0;
-    MLOG("[peak] frame=%llu fps=%.1f ft_ms p50=%.2f p95=%.2f max=%.2f spikes50=%llu "
+    pthread_mutex_lock(&g_smu); unsigned pk_ghost = g_ghost.n; pthread_mutex_unlock(&g_smu);
+    pthread_mutex_lock(&g_deferred_mu);
+    unsigned long pk_def = (unsigned long)(g_deferred ? g_deferred.count : 0);
+    pthread_mutex_unlock(&g_deferred_mu);
+    uint64_t pk_ddraws = pk_sat_sub(g_stat_draw, pk_prev_draw);
+    int regime = pk_ddraws < 3000 ? 0 : pk_ddraws < 9000 ? 1 : 2;
+    if (pk_draw_regime >= 0 && regime != pk_draw_regime)
+        dm_peak_crumb("draw regime %d->%d ddraws %llu frame %llu",
+                      pk_draw_regime, regime, (unsigned long long)pk_ddraws, frame);
+    pk_draw_regime = regime;
+    if (cs.added != pk_prev_added || cs.misses != pk_prev_miss)
+        dm_peak_crumb("archive dmiss %llu dadded %llu saved %llu write_failed %d frame %llu",
+                      (unsigned long long)pk_sat_sub(cs.misses, pk_prev_miss),
+                      (unsigned long long)pk_sat_sub(cs.added, pk_prev_added),
+                      cs.saved, cs.write_failed, frame);
+    if (g_pkg_uploads != pk_prev_pkg_uploads)
+        dm_peak_crumb("texture first-uploads +%llu total %llu frame %llu",
+                      (unsigned long long)pk_sat_sub(g_pkg_uploads, pk_prev_pkg_uploads),
+                      (unsigned long long)g_pkg_uploads, frame);
+    pk_prev_pkg_uploads = g_pkg_uploads;
+    MLOG("[peak] t=%.3fs frame=%llu fps=%.1f ft_ms p50=%.2f p95=%.2f max=%.2f spikes50=%llu "
          "footprint=%lluMB rss=%lluMB avail=%lluMB gpu=%lluMB thermal=%ld bc_tex=%lluMB "
-         "archive dhit=%llu dmiss=%llu dadded=%llu input dsamples=%llu dpress=%llu dcamera=%llu "
+         "archive dhit=%llu dmiss=%llu dadded=%llu saved=%llu write_failed=%d bypassed=%llu "
+         "ghost=%u deferred=%lu input dsamples=%llu dpress=%llu dcamera=%llu "
          "draws=%llu ddraws=%llu cond dskip=%llu ddraw=%llu unknown=%llu prim_fail=%llu",
+         (bp_now() - g_bp_t0) / 1e9,
          frame, fps, p50, p95, mx, (unsigned long long)pk_spikes,
          (unsigned long long)pk_footprint_mb(), rss_mb, avail,
          (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
          (long)NSProcessInfo.processInfo.thermalState,
          (unsigned long long)pk_bc_tex_mb(),
-         (unsigned long long)(cs.hits - pk_prev_hit),
-         (unsigned long long)(cs.misses - pk_prev_miss),
-         (unsigned long long)(cs.added - pk_prev_added),
+         (unsigned long long)pk_sat_sub(cs.hits, pk_prev_hit),
+         (unsigned long long)pk_sat_sub(cs.misses, pk_prev_miss),
+         (unsigned long long)pk_sat_sub(cs.added, pk_prev_added),
+         cs.saved, cs.write_failed, cs.bypassed, pk_ghost, pk_def,
          (unsigned long long)(samples - pk_prev_samples),
          (unsigned long long)(presses - pk_prev_presses),
          (unsigned long long)(drags - pk_prev_drags),
          (unsigned long long)g_stat_draw,
-         (unsigned long long)(g_stat_draw - pk_prev_draw),
+         (unsigned long long)pk_ddraws,
          (unsigned long long)(pk_cond_skip - pk_prev_cond_skip),
          (unsigned long long)(pk_cond_draw - pk_prev_cond_draw),
          (unsigned long long)pk_cond_unknown,
@@ -162,4 +319,10 @@ static void dm_peak_log_stat(unsigned long long frame, unsigned long long rss_mb
     pk_prev_samples = samples; pk_prev_presses = presses; pk_prev_drags = drags;
     pk_prev_draw = g_stat_draw;
     pk_prev_cond_skip = pk_cond_skip; pk_prev_cond_draw = pk_cond_draw;
+    if (avail && avail < 200) {
+        pthread_mutex_lock(&pk_crumb_mu);
+        pk_crumb_dump_locked("low-avail stat", 24);
+        pthread_mutex_unlock(&pk_crumb_mu);
+    }
+    fflush(stderr);
 }
