@@ -233,6 +233,8 @@ jobs:
                     b'stable-archive', b'archive-adopt', b'checkpoint-migrate-any',
                     b'checkpoint-kept', b'retry-only-missing', b'archive-missing',
                     b'loaded_shards=', b'whole_rebake=0',
+                    b'capture_registered=', b'DM_TEXCACHE_CAPTURE',
+                    b'[texcache] capture registered', b'capture_manifest_hit=',
                     b'storage-check-after-archive-load', b'building-skipped-storage-complete',
                     b'checkpoint-never-truncated',
                     b'dm_texcache_checkpoint.tsv', b'DM_TEXCACHE_CAP_MB',

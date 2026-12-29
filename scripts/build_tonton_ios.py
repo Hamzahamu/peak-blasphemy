@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 28  # v28: archive load before storage-check, storage-complete skip, checkpoint never truncated
+OVERLAY_VERSION = 29  # v29: test9 copy-source capture texcache (hash-proven eviction), v28 storage-complete skip kept
 
 
 def say(message):
@@ -308,6 +308,7 @@ def classic_engine(cache):
                     'static void dm_texcache_register_resolved(const tex_t *, id, int);\n'
                     'static void dm_texcache_forget(uint64_t);\n'
                     'static int dm_texcache_spare_keep(id<MTLTexture>);\n'
+                    'static void dm_texcache_capture_copy(const tex_t *, id<MTLTexture>, const void *, uint64_t, size_t, uint32_t, uint32_t, int32_t, int32_t, int32_t, unsigned, unsigned, int);\n'
                     'static id<MTLTexture> tex_mtl_(const tex_t *ct);')
             replace(legacy_renderer,
                     'static void tex_format_stat(void) {',
@@ -333,6 +334,19 @@ def classic_engine(cache):
                     '                pk->spare = old; pk->spare_fence = g_fence + 1;',
                     '                if (dm_texcache_spare_keep(old)) { pk->spare = old; pk->spare_fence = g_fence + 1; }'
                     ' else { defer_obj_release(old); pk->spare = nil; pk->spare_fence = 0; }   /* spare cap audit 6-3; no trailing line comment: original line continues */')
+            # Test9 copy-source capture: count GPU writes per captured
+            # serial (gpu_tex_mark hook) and capture exact upload bytes
+            # in copy_b2t after its gpu_tex_mark, before the blit.
+            replace(legacy_renderer,
+                    'static void gpu_tex_mark(uint64_t serial) {\n    if (!serial) return;',
+                    'static void dm_texcache_gpu_write(uint64_t);   // test9 capture dirty tracking, defined in dm_texcache.inc\n'
+                    'static void gpu_tex_mark(uint64_t serial) {\n    if (!serial) return;\n    dm_texcache_gpu_write(serial);')
+            replace(legacy_renderer,
+                    '    gpu_tex_mark(c->tex->serial);\n    uint32_t upf; int ubpp;',
+                    '    gpu_tex_mark(c->tex->serial);\n'
+                    '    { id<MTLBuffer> cap_src = (__bridge id<MTLBuffer>)mb;   // test9: capture exact uploaded bytes, hash-proven eviction\n'
+                    '      if (cap_src.contents) dm_texcache_capture_copy(c->tex, t, (const uint8_t *)cap_src.contents + mo, img * (uint64_t)nz, row, c->r.width, c->r.height, c->r.xoffset, c->r.yoffset, c->r.zoffset, level, layer0, nz); }\n'
+                    '    uint32_t upf; int ubpp;')
             replace(legacy_renderer,
                     '        size_t want = UP_SLOT_BLOCK; while (want < need) want <<= 1;',
                     '        size_t want = UP_SLOT_BLOCK; while (want < need && want < (16u << 20)) want <<= 1;   // staging slot cap 16 MiB (audit §6 #4); larger uploads use retired overflow blocks')

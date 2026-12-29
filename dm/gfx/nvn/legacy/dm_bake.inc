@@ -1183,7 +1183,9 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  "flag_image=%llu flag_compressible=%llu flag_linear=%llu flag_linear_rt=%llu flag_sparse=%llu flag_display=%llu flag_video=%llu compressible_relaxed=%llu "
                  "reasons_sum=%llu attempts_sum_ok=%d resident=%lluMB/%llu cap=%lluMB coverage_pct=%llu "
                  "evictions=%llu evict_skipped gpu_written=%llu rt=%llu dirty=%llu holder=%llu enforce_over_cap=%llu periodic_enforces=%llu periodic_evict=%lluMB "
-                 "reloads=%llu reload_max=%llums stall8=%llu spare_trim=%lluMB staging_trim=%lluMB",
+                 "reloads=%llu reload_max=%llums stall8=%llu spare_trim=%lluMB staging_trim=%lluMB "
+                 "capture_attempts=%llu capture_registered=%llu capture_manifest_hit=%llu capture_file_hit=%llu capture_written=%llu capture_written_mb=%llu "
+                 "capture_skip_small=%llu capture_skip_partial=%llu capture_skip_format=%llu capture_write_fail=%llu evict_skip_capture_dirty=%llu",
                  (unsigned long long)ram_seq, (unsigned long long)att,
                  (unsigned long long)tc.att_ordinary, (unsigned long long)tc.att_packaged,
                  (unsigned long long)tc.att_shared, (unsigned long long)tc.att_have,
@@ -1223,7 +1225,18 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  (unsigned long long)tc.reloads, (unsigned long long)tc.reload_max_ms,
                  (unsigned long long)tc.reload_stall8,
                  (unsigned long long)(tc.spare_trim_bytes >> 20),
-                 (unsigned long long)(tc.staging_trim_bytes >> 20));
+                 (unsigned long long)(tc.staging_trim_bytes >> 20),
+                 (unsigned long long)tc.capture_attempts,
+                 (unsigned long long)tc.capture_registered,
+                 (unsigned long long)tc.capture_manifest_hit,
+                 (unsigned long long)tc.capture_file_hit,
+                 (unsigned long long)tc.capture_written,
+                 (unsigned long long)(tc.capture_bytes_written >> 20),
+                 (unsigned long long)tc.capture_skip_small,
+                 (unsigned long long)tc.capture_skip_partial,
+                 (unsigned long long)tc.capture_skip_format,
+                 (unsigned long long)tc.capture_write_fail,
+                 (unsigned long long)tc.evict_skipped_capture_dirty);
             // Non-Metal slice, counters only (no VM walk, no malloc zone
             // stats -- test4 hang). footprint-Metal is the clean split;
             // unnamed_footprint above overlaps Metal and must not be

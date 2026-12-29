@@ -66,6 +66,34 @@
 // textures (DM_TEXCACHE_CAP_MB), pressure evicts to 50% (avail<150 MB)
 // / 25% (memory warning). DM_TEXCACHE=0 disables build+cap; DM_BAKE=0
 // disables everything here.
+//
+// Test9 copy-source capture (the ONE RAM lever; test8 log proof:
+// attempts=625 registered=0 hash_no_match=578 compressible_relaxed=579,
+// root_tex other=368MB resident uncapped, footprint 2257MB/avail 90MB
+// at frame 300, movie spike to 2341MB/avail 6MB then silence).
+// Root cause of hash_no_match, proven from code order, not padding:
+// copy_b2t first calls tex_mtl(tex) -- ordinary creation, where
+// dm_texcache_initial hashes the guest texture pool bytes -- and only
+// then blits the pixels from the staging buffer into the MTLTexture.
+// The guest pool bytes never receive the pixels on this path, so the
+// hash was over uninitialized/stale storage; afterwards gpu_tex_mark
+// blocks registration and eviction. Manifest sizes for the logged
+// dimensions are exact-linear, so padded rows were not the cause.
+// Fix: at copy_b2t time, capture the exact staging bytes being
+// uploaded (full level-0 single-mip RGBA8/RGBA8_SRGB/R8 only, row
+// padding stripped), SHA-256 them, and store them in the same
+// hash-verified disk cache (skipping the write when the bake already
+// stored that hash; manifest_hit counts how often the captured hash
+// is a manifest row). Identity proof: the cache file holds the exact
+// bytes uploaded into this MTLTexture, reload re-verifies the full
+// SHA-256 before uploading, and any later GPU write (draw/clear/copy/
+// image, counted per captured serial via gpu_tex_mark) or render-
+// target use makes eviction skip the entry. No texture can be served
+// wrong: eviction only drops a texture whose current content is
+// proven byte-identical to its hash-verified cache file. Existing
+// cap (384 MiB) + pressure eviction (50%/25% of cap) then reclaim
+// the previously uncapped other_asset textures. DM_TEXCACHE_CAPTURE=0
+// disables capture only (today's game exactly).
 #include <compression.h>
 __asm__(".linker_option \"-lcompression\"");   // libcompression (LZFSE), same self-link pattern as nvn_capture.c
 #include <sys/stat.h>
@@ -116,6 +144,11 @@ typedef struct {
     uint64_t r_padded_source, r_already, r_disabled;
     uint64_t evict_skipped_gpu_written, evict_skipped_dirty, evict_skipped_holder;
     uint64_t evict_skipped_rt, enforce_over_cap;
+    // Test9 copy-source capture counters.
+    uint64_t capture_attempts, capture_registered, capture_manifest_hit;
+    uint64_t capture_file_hit, capture_written, capture_bytes_written;
+    uint64_t capture_skip_small, capture_skip_partial, capture_skip_format;
+    uint64_t capture_write_fail, evict_skipped_capture_dirty;
     uint64_t periodic_enforces, periodic_evict_bytes;
 } dm_texcache_stats;
 static dm_texcache_stats g_tc_stats;
@@ -933,6 +966,8 @@ typedef struct {
     uint64_t bytes, last_frame, source_size;
     int w, h, format, mips, resident;
     int packaged;               // holder is NvPkg; evict re-verifies guest hash
+    int captured;               // test9: content captured at copy_b2t upload
+    uint64_t capture_gpu_writes; // GPU-write count at capture; evict needs equal
     tex_t tex;                  // snapshot for evict-time deswizzle re-verify
 } dm_tc_entry;
 static dm_tc_entry *g_tc_entries;
@@ -979,7 +1014,28 @@ static void dm_texcache_touch(id<MTLTexture> mt) {
     if (e) e->last_frame = atomic_load(&g_cur_frame);
     pthread_mutex_unlock(&g_tc_mu);
 }
+static NSMutableDictionary<NSNumber *, NSNumber *> *g_tc_gpu_writes;
+static pthread_mutex_t g_tc_write_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_tc_any_captured;
+// Called from gpu_tex_mark (overlay hook) for every GPU write mark;
+// only captured serials are counted, everything else is one lookup.
+static void dm_texcache_gpu_write(uint64_t serial) {
+    if (!serial || !atomic_load(&g_tc_any_captured)) return;
+    pthread_mutex_lock(&g_tc_write_mu);
+    NSNumber *n = g_tc_gpu_writes[@(serial)];
+    if (n) g_tc_gpu_writes[@(serial)] = @(n.unsignedLongLongValue + 1);
+    pthread_mutex_unlock(&g_tc_write_mu);
+}
+static uint64_t dm_tc_gpu_write_count(uint64_t serial) {
+    pthread_mutex_lock(&g_tc_write_mu);
+    uint64_t n = g_tc_gpu_writes[@(serial)].unsignedLongLongValue;
+    pthread_mutex_unlock(&g_tc_write_mu);
+    return n;
+}
 static void dm_texcache_forget(uint64_t serial) {
+    pthread_mutex_lock(&g_tc_write_mu);
+    [g_tc_gpu_writes removeObjectForKey:@(serial)];
+    pthread_mutex_unlock(&g_tc_write_mu);
     if (!g_tc_nentries) return;
     pthread_mutex_lock(&g_tc_mu);
     for (uint32_t i = 0; i < g_tc_nentries;)
@@ -1011,7 +1067,16 @@ static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char
         // disk cache holds the asset bytes, not the GPU result. Mark the
         // entry non-evictable by ageing it to now and try the next victim;
         // bounded by the entry count because last_frame only moves forward.
-        if (gpu_tex_written(victim->serial)) {
+        if (victim->captured) {
+            // Captured content is evictable only while no GPU write has
+            // touched it since the captured upload (the upload's own
+            // gpu_tex_mark precedes capture and is not counted).
+            if (dm_tc_gpu_write_count(victim->serial) != victim->capture_gpu_writes) {
+                g_tc_stats.evict_skipped_capture_dirty++;
+                victim->last_frame = frame;
+                continue;
+            }
+        } else if (gpu_tex_written(victim->serial)) {
             g_tc_stats.evict_skipped_gpu_written++;
             victim->last_frame = frame;
             continue;
@@ -1418,6 +1483,184 @@ static int dm_texcache_try_register(const tex_t *t, id<MTLTexture> mt, int branc
     pthread_mutex_unlock(&g_tc_mu);
     return 1;
 }
+
+// ---- test9 copy-source capture (see header proof) ----
+// Called from copy_b2t (overlay hook) after gpu_tex_mark and before
+// the blit is encoded, with the CPU-readable staging source. Only a
+// full level-0 single-mip upload of an uncompressed 2D texture is
+// captured; anything else is counted and left exactly as today.
+static int dm_texcache_capture_enabled(void) {
+    const char *e = getenv("DM_TEXCACHE_CAPTURE");
+    return dm_texcache_enabled() && !(e && !strcmp(e, "0"));
+}
+static void dm_texcache_capture_copy(const tex_t *t, id<MTLTexture> mt,
+                                     const void *src, uint64_t src_bytes,
+                                     size_t row, uint32_t rw, uint32_t rh,
+                                     int32_t xoff, int32_t yoff, int32_t zoff,
+                                     unsigned level, unsigned layer0, int nz) {
+    if (!t || !mt || !src || !dm_texcache_capture_enabled()) return;
+    pthread_mutex_lock(&g_tc_mu);
+    g_tc_stats.capture_attempts++;
+    pthread_mutex_unlock(&g_tc_mu);
+    int unity_format = 0, bpp = 0;
+    if (t->d.format == NVN_FORMAT_RGBA8 || t->d.format == NVN_FORMAT_RGBA8_SRGB) {
+        unity_format = 4; bpp = 4;   // RGBA32
+    } else if (t->d.format == NVN_FORMAT_R8) {
+        unity_format = 1; bpp = 1;   // Alpha8
+    }
+    uint32_t bad_flags = t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE |
+        NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
+        NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_DISPLAY |
+        NVN_TEXTURE_FLAGS_VIDEO_DECODE);
+    int levels = t->d.levels ? t->d.levels : 1;
+    if (!bpp || bad_flags || t->d.target != 1 || t->d.samples > 1 ||
+        fmt_compressed(t->d.format) || fmt_depth(t->d.format)) {
+        pthread_mutex_lock(&g_tc_mu);
+        g_tc_stats.capture_skip_format++;
+        pthread_mutex_unlock(&g_tc_mu);
+        return;
+    }
+    if (levels != 1 || level != 0 || layer0 != 0 || nz != 1 ||
+        xoff != 0 || yoff != 0 || zoff != 0 ||
+        rw != t->d.width || rh != t->d.height ||
+        row < (size_t)rw * (size_t)bpp ||
+        src_bytes < (uint64_t)row * (rh - 1) + (uint64_t)rw * (uint64_t)bpp) {
+        pthread_mutex_lock(&g_tc_mu);
+        g_tc_stats.capture_skip_partial++;
+        pthread_mutex_unlock(&g_tc_mu);
+        return;
+    }
+    uint64_t linear = (uint64_t)rw * (uint64_t)rh * (uint64_t)bpp;
+    const char *me = getenv("DM_TEXCACHE_CAPTURE_MIN_KB");
+    uint64_t min_bytes = (uint64_t)(me ? atol(me) : 128) << 10;
+    if (linear < min_bytes || linear > DM_TEXCACHE_MAX_SOURCE) {
+        pthread_mutex_lock(&g_tc_mu);
+        g_tc_stats.capture_skip_small++;
+        pthread_mutex_unlock(&g_tc_mu);
+        return;
+    }
+    if (dm_peak_rt_tagged(mt)) {   // already used as a render target
+        pthread_mutex_lock(&g_tc_mu);
+        g_tc_stats.capture_skip_format++;
+        pthread_mutex_unlock(&g_tc_mu);
+        return;
+    }
+    // Hash the exact uploaded bytes, row padding stripped.
+    const uint8_t *bytes = (const uint8_t *)src;
+    size_t tight = (size_t)rw * (size_t)bpp;
+    CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
+    if (row == tight) CC_SHA256_Update(&ctx, bytes, (CC_LONG)linear);
+    else for (uint32_t y = 0; y < rh; y++)
+        CC_SHA256_Update(&ctx, bytes + (size_t)y * row, (CC_LONG)tight);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[65];
+    for (unsigned i = 0; i < sizeof digest; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    hex[64] = 0;
+    // Manifest hit is counted (root-cause proof on device) but never
+    // required: identity rests on the captured bytes themselves.
+    int manifest_hit = 0;
+    pthread_mutex_lock(&g_tc_mu);
+    if (dm_tc_parse_manifest() && g_tc_by_sha[@(hex)]) {
+        dm_tc_row *r = &g_tc_rows[g_tc_by_sha[@(hex)].unsignedIntValue];
+        manifest_hit = r->w == (int)rw && r->h == (int)rh && r->mips == 1 &&
+                       dm_tc_unity_bpp(r->format) == bpp &&
+                       (uint64_t)r->source_size == linear;
+    }
+    if (manifest_hit) g_tc_stats.capture_manifest_hit++;
+    pthread_mutex_unlock(&g_tc_mu);
+    NSString *dir = dm_tc_cache_dir();
+    if (!dir) {
+        pthread_mutex_lock(&g_tc_mu);
+        g_tc_stats.capture_write_fail++;
+        pthread_mutex_unlock(&g_tc_mu);
+        return;
+    }
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES attributes:nil error:nil];
+    struct stat cst;
+    int file_hit = !stat(dm_tc_cache_path(dir, hex).fileSystemRepresentation, &cst) &&
+                   cst.st_size > (off_t)sizeof(dm_tc_header);
+    if (file_hit) {
+        pthread_mutex_lock(&g_tc_mu);
+        g_tc_stats.capture_file_hit++;
+        pthread_mutex_unlock(&g_tc_mu);
+    } else {
+        // Store the captured bytes in the same hash-verified cache.
+        const uint8_t *raw = bytes;
+        uint8_t *tight_buf = NULL;
+        if (row != tight) {
+            tight_buf = malloc((size_t)linear);
+            if (!tight_buf) {
+                pthread_mutex_lock(&g_tc_mu);
+                g_tc_stats.capture_write_fail++;
+                pthread_mutex_unlock(&g_tc_mu);
+                return;
+            }
+            for (uint32_t y = 0; y < rh; y++)
+                memcpy(tight_buf + (size_t)y * tight, bytes + (size_t)y * row, tight);
+            raw = tight_buf;
+        }
+        dm_tc_row rowrec; memset(&rowrec, 0, sizeof rowrec);
+        rowrec.w = (int)rw; rowrec.h = (int)rh; rowrec.format = unity_format;
+        rowrec.mips = 1; rowrec.source_size = (int64_t)linear;
+        snprintf(rowrec.sha, sizeof rowrec.sha, "%s", hex);
+        uint64_t written = 0;
+        int ok = dm_tc_cache_write(dir, &rowrec, raw, &written);
+        free(tight_buf);
+        pthread_mutex_lock(&g_tc_mu);
+        if (ok) { g_tc_stats.capture_written++; g_tc_stats.capture_bytes_written += written; }
+        else g_tc_stats.capture_write_fail++;
+        pthread_mutex_unlock(&g_tc_mu);
+        if (!ok) return;   // no disk proof, no registration: today's game
+    }
+    alias_key ak; memset(&ak, 0, sizeof ak);
+    ak.pool = (uint64_t)(uintptr_t)t->pool; ak.off = t->off; ak.d = t->d;
+    nvn2_rgba8_alias(&ak);
+    // Start counting GPU writes for this serial from this capture;
+    // the upload's own mark already happened and is not counted.
+    pthread_mutex_lock(&g_tc_write_mu);
+    if (!g_tc_gpu_writes) g_tc_gpu_writes = [NSMutableDictionary dictionary];
+    g_tc_gpu_writes[@(t->serial)] = @0;
+    pthread_mutex_unlock(&g_tc_write_mu);
+    atomic_store(&g_tc_any_captured, 1);
+    pthread_mutex_lock(&g_tc_mu);
+    dm_tc_entry *e = NULL;
+    for (uint32_t i = 0; i < g_tc_nentries; i++)
+        if (g_tc_entries[i].serial == t->serial) { e = &g_tc_entries[i]; break; }
+    if (!e) {
+        if (g_tc_nentries == g_tc_entries_cap) {
+            g_tc_entries_cap = g_tc_entries_cap ? g_tc_entries_cap * 2 : 256;
+            g_tc_entries = realloc(g_tc_entries, g_tc_entries_cap * sizeof *g_tc_entries);
+        }
+        if (!g_tc_entries) { pthread_mutex_unlock(&g_tc_mu); return; }
+        e = &g_tc_entries[g_tc_nentries++];
+        memset(e, 0, sizeof *e);
+    }
+    e->serial = t->serial; e->ak = ak;
+    snprintf(e->sha, sizeof e->sha, "%s", hex);
+    e->mt = mt; e->bytes = mt.allocatedSize;
+    e->last_frame = atomic_load(&g_cur_frame);
+    e->source_size = linear;
+    e->w = (int)rw; e->h = (int)rh; e->format = unity_format; e->mips = 1;
+    e->resident = 1; e->packaged = 0; e->captured = 1;
+    e->capture_gpu_writes = 0;
+    e->tex = *t;
+    g_tc_stats.capture_registered++;
+    uint64_t registered = g_tc_stats.capture_registered;
+    dm_tc_recount_locked();
+    uint64_t resident_mb = g_tc_stats.resident_bytes >> 20;
+    dm_tc_enforce_locked(dm_texcache_cap(), mt, "cap-capture");
+    pthread_mutex_unlock(&g_tc_mu);
+    if (registered <= 8 || registered % 64 == 0)
+        MLOG("[texcache] capture registered ser=%llu %ux%u fmt=%#x bytes=%lluMB manifest_hit=%d resident=%lluMB cap=%lluMB capture_registered=%llu",
+             (unsigned long long)t->serial, rw, rh, t->d.format,
+             (unsigned long long)(linear >> 20), manifest_hit,
+             (unsigned long long)resident_mb,
+             (unsigned long long)(dm_texcache_cap() >> 20),
+             (unsigned long long)registered);
+}
+
 // Branch hooks wired by the overlay in tex_mtl_ (test3 fix: registration
 // was ordinary-branch-only and every early exit was uncounted).
 static void dm_texcache_register_packaged(const tex_t *t, id<MTLTexture> mt) {
@@ -1566,6 +1809,7 @@ static int dm_texcache_reload(const tex_t *t, id<MTLTexture> *out) {
         if (!e->resident && e->serial == t->serial && !strcmp(e->sha, entry.sha)) {
             e->mt = mt; e->bytes = mt.allocatedSize; e->resident = 1;
             e->last_frame = atomic_load(&g_cur_frame);
+            if (e->captured) e->capture_gpu_writes = dm_tc_gpu_write_count(e->serial);
             break;
         }
     }
