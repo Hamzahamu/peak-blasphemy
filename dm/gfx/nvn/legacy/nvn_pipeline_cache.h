@@ -8,6 +8,10 @@ typedef struct {
     // Quarantined pipelines still compile/draw, just unarchived; they
     // do not latch write_failed and do not invalidate the checkpoint.
     uint64_t quarantined;
+    // Bulk-quarantine skips (test6): write-mask-none class + proven
+    // poison pairs, skipped before archive add with no serialize-retry.
+    // Counted honest missing; never latch write_failed/checkpoint.
+    uint64_t bulk_skipped;
     int loaded, write_failed, disabled;
 } nvn_cache_status;
 void nvn_cache_snapshot(nvn_cache_status *out);

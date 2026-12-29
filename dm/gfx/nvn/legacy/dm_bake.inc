@@ -201,7 +201,10 @@ static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString 
              fin, atomic_load(&c->built), atomic_load(&c->failed),
              atomic_load(&c->skipped), (bp_now() - c->t0) / 1e9);
         dm_bake_ram("during", 0);
-        nvn_cache_flush();   // bound archive loss on a kill; atomic replace inside
+        // Batched saves (test6): flushing every 512 items serialized all
+        // 8 shards ~37 times; every 2048 bounds kill loss the same way
+        // (checkpoint + archive-loaded check) with a quarter the saves.
+        if (fin % 2048 == 0) nvn_cache_flush();
     }
     (void)done;
 }
@@ -577,11 +580,12 @@ static void dm_bake_run(void) {
              atomic_load(&ctxp->can_fail), atomic_load(&ctxp->invalid),
              atomic_load(&ctxp->can_fail) ? "incomplete" : "built-canonical");
         { nvn_cache_status acs; nvn_cache_snapshot(&acs);
-          MLOG("[peak-coverage] category=pipelines_archive archive_hits=%llu archive_misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d quarantined=%llu abi=%s disabled=%d status=%s checkpoint_ok_only_if_persisted=1 missing_list=Documents/dm_bake_checkpoint.tsv",
+          MLOG("[peak-coverage] category=pipelines_archive archive_hits=%llu archive_misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu abi=%s disabled=%d status=%s checkpoint_ok_only_if_persisted=1 missing_list=Documents/dm_bake_checkpoint.tsv",
                (unsigned long long)acs.hits, (unsigned long long)acs.misses,
                (unsigned long long)acs.bypassed, (unsigned long long)acs.added,
                (unsigned long long)acs.saved, acs.write_failed,
-               (unsigned long long)acs.quarantined, nvn_cache_abi(), acs.disabled,
+               (unsigned long long)acs.quarantined,
+               (unsigned long long)acs.bulk_skipped, nvn_cache_abi(), acs.disabled,
                (!acs.disabled && !acs.write_failed && acs.saved >= acs.added)
                    ? "persisted" : "incomplete-not-persisted");
           MLOG("[peak-coverage] category=pipelines_runtime runtime_miss_logging=armed runtime_misses=%llu status=non-claim-exact-runtime-descriptors-not-enumerable-pre-draw any-gameplay-archive-miss-logged-as-coverage-failure-with-identity",
@@ -663,6 +667,11 @@ static void dm_bake_run(void) {
          (unsigned long long)(g_c1_alloc_bytes >> 20),
          cs.hits, cs.misses, cs.added, cs.saved, cs.write_failed, cs.disabled,
          (bp_now() - t0) / 1e9);
+    MLOG("[bake] bake-time seconds=%.1f bulk-quarantine quarantined=%llu bulk_skipped=%llu "
+         "archive added=%llu saved=%llu write_failed=%d (quarantined/bulk-skipped counted "
+         "honest missing, checkpoint ok only if all non-quarantined persisted)",
+         (bp_now() - t0) / 1e9, cs.quarantined, cs.bulk_skipped,
+         cs.added, cs.saved, cs.write_failed);
     // Checkpoint ok must mean persisted. If the archive did not save
     // everything added this run, invalidate the checkpoint (beside the
     // save, never inside it) so the next launch rebakes instead of
@@ -676,8 +685,9 @@ static void dm_bake_run(void) {
              cs.added, cs.saved, cs.write_failed,
              moved ? "invalidated" : "could not be invalidated");
     } else if (path && !cs.disabled) {
-        MLOG("[bake] checkpoint persisted: archive saved=%llu added=%llu write_failed=0 quarantined=%llu abi=%s; "
+        MLOG("[bake] checkpoint persisted: archive saved=%llu added=%llu write_failed=0 quarantined=%llu bulk_skipped=%llu abi=%s; "
              "next launch skip is honest", cs.saved, cs.added, cs.quarantined,
+             cs.bulk_skipped,
              nvn_cache_abi());
     }
     dm_bake_ram("after", 0);

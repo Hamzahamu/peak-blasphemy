@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
 #include <stdatomic.h>
 #include "nvn_pipeline_cache.h"
 #include "dmsh_chain.h"
@@ -29,14 +30,42 @@
 // not latch for quarantined poison, and the checkpoint is ok only when
 // truly persisted (saved>=added, write_failed=0). A quarantined
 // pipeline still compiles and draws exactly as before, unarchived.
+//
+// Test6 defect (proof, log 2026-12-29): that quarantine was O(n^2). Bake
+// reached 5120 items in 7.4s, then each poison pipeline (1046 total, all
+// depth=260 stencil=260 topo=3 c=115/80, "expecting 'fragment' stage")
+// cost a trial serialize of the retained shard file + every accepted
+// descriptor, ~1.4s each: 1514.95s total, only 1025 pipelines saved, and
+// one "Too many open files" serialize failure (trial archives held by
+// the flush autorelease pool) latched write_failed=1 and invalidated
+// the checkpoint. Fix here, bulk first, probe last:
+//  - bulk class skip before any archive add: a colour attachment whose
+//    write mask is none (fragment writes no colour(0); pso_desc zeroes
+//    the mask for unwritten outputs) is never archived. It still
+//    compiles/draws exactly as before, counted bulk_skipped, honest.
+//  - pair-level bulk quarantine: one proven poison pair (label
+//    vs/fs/topology) bulk-skips every later variant/shard of that pair
+//    with no serialize-retry (test5 keyed exact signature, so the same
+//    pair re-poisoned per colour format and per shard: 664 pairs made
+//    1046 quarantine serializes).
+//  - quarantine rebuild probes each remaining candidate ONCE on an
+//    empty trial archive (one pipeline, not retained+accepted), inside
+//    its own autorelease pool so trial FDs close immediately; accepted
+//    descriptors are added to the rebuilt archive once and the caller
+//    serializes once. Probe count/time are logged.
+//  - batch flush bound raised and async flushes coalesced, so shard
+//    serializes are batched, not per-32-adds.
+// Checkpoint rule unchanged and now reachable: ok only when every
+// non-quarantined pipeline persisted (saved>=added, write_failed=0);
+// quarantined/bulk-skipped are counted missing, never invalidating.
 #define PCLOG(...) do { fprintf(stderr, "[pipeline-cache] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 // Bump only when descriptor generation or utility shader semantics change.
-#define CACHE_ABI "nvn-ios17-pso-12"   // pso-12: archive quarantine (test5 serialize poison), validation beyond functionType
+#define CACHE_ABI "nvn-ios17-pso-13"   // pso-13: bulk-quarantine (test6 O(n^2) quarantine, 25min bake), write-mask class skip, pair-level quarantine, single-pipeline probes
 const char *nvn_cache_abi(void) { return CACHE_ABI; }
 #define CACHE_SHARDS 8
 #define CACHE_MAX_BYTES (256ull << 20)        // per shard
 #define CACHE_RESERVE_BYTES (128ull << 20)    // free-space floor, not cap+reserve
-#define CACHE_PENDING_BATCH 32                // flush trigger: bounds quarantine rebuild segment
+#define CACHE_PENDING_BATCH 128               // flush trigger: bounds quarantine probe segment, batches shard serializes
 static pthread_mutex_t cache_mu = PTHREAD_MUTEX_INITIALIZER;
 typedef struct {
     id<MTLBinaryArchive> archive;
@@ -49,6 +78,7 @@ typedef struct {
 } cache_shard;
 static NSMutableSet<NSString *> *quarantine_set;   // signatures never re-added
 static uint64_t quarantined_total;
+static uint64_t bulk_skipped_total;   // write-mask-none class + pair-level bulk quarantine, never serialize-retried
 static cache_shard shards[CACHE_SHARDS];
 static id<MTLDevice> cache_device;   // for shard reset after a serialize failure
 static int flush_failures, fragmentless_logged;
@@ -81,6 +111,7 @@ static void aggregate_locked(void) {
     stats.loaded = loaded;
     stats.write_failed = write_failed;
     stats.quarantined = quarantined_total;
+    stats.bulk_skipped = bulk_skipped_total;
 }
 static int shard_for(NSString *a, NSString *b) {
     uint64_t h = 1469598103934665603ull;
@@ -193,12 +224,28 @@ static NSString *render_signature(MTLRenderPipelineDescriptor *d, int specialize
         (unsigned long)d.stencilAttachmentPixelFormat];
     for (int i = 0; i < 8; i++)
         [s appendFormat:@"%lu,", (unsigned long)d.colorAttachments[i].pixelFormat];
+    [s appendString:@"w="];
+    for (int i = 0; i < 8; i++)
+        [s appendFormat:@"%lu,", (unsigned long)d.colorAttachments[i].writeMask];
     return s;
 }
 static NSString *compute_signature(id<MTLFunction> fn) {
     return [NSString stringWithFormat:@"compute|%@|const=%lu",
             fn.name ?: @"-",
             (unsigned long)fn.functionConstantsDictionary.count];
+}
+// Pair-level bulk-quarantine identity: the descriptor label carries
+// vs/fs keys + topology. One proven poison pair bulk-skips all its
+// colour/depth variants in every shard, no serialize-retry per variant.
+static NSString *render_pair_key(MTLRenderPipelineDescriptor *d) {
+    return [@"pair|" stringByAppendingString:d.label ?: @"-"];
+}
+static NSString *descriptor_pair_key(id descriptor) {
+    if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]])
+        return render_pair_key(descriptor);
+    if ([descriptor isKindOfClass:[MTLComputePipelineDescriptor class]])
+        return compute_signature(((MTLComputePipelineDescriptor *)descriptor).computeFunction);
+    return @"unknown";
 }
 // Validation beyond functionType, before any archive add. Returns a
 // reason string when the descriptor must not be archived (it still
@@ -220,6 +267,16 @@ static const char *render_archive_reject(MTLRenderPipelineDescriptor *desc,
     // Depth-only / transform-feedback style: fragment present but
     // rasterization off serializes as a fragment-less pipeline.
     if (!desc.rasterizationEnabled) return "rasterization-disabled";
+    // Bulk-quarantine class (test6): colour attachment present but its
+    // write mask is none -- the fragment writes no colour(0) (pso_desc
+    // zeroes the mask for unwritten outputs; depth/stencil-only and
+    // MRT-offset fragments). This is the serialize-poison class proven
+    // on device (depth=260 stencil=260 topo=3 c=115/80, "expecting
+    // 'fragment' stage", 1046 pipelines). Never archived, never
+    // serialize-retried; still compiles and draws exactly as before.
+    if (desc.colorAttachments[0].pixelFormat != MTLPixelFormatInvalid &&
+        desc.colorAttachments[0].writeMask == MTLColorWriteMaskNone)
+        return "bulk-quarantine-color-write-mask-none";
     if (!can_archive(desc.vertexFunction) || !can_archive(desc.fragmentFunction))
         return "function-constants-pre-ios18";
     if (specialized) {
@@ -235,10 +292,14 @@ static void pending_add_locked(int shard, id descriptor) {
 // Flush soon when a shard's pending segment reaches the batch bound, so
 // a serialize failure rebuilds at most ~batch descriptors. Async: the
 // add path holds cache_mu and must not serialize inline.
+static _Atomic int flush_queued;
 static void maybe_batch_flush_locked(int shard) {
-    if (shards[shard].pending.count >= CACHE_PENDING_BATCH)
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                       ^{ nvn_cache_flush(); });
+    if (shards[shard].pending.count >= CACHE_PENDING_BATCH &&
+        !atomic_exchange(&flush_queued, 1))
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            nvn_cache_flush();
+            atomic_store(&flush_queued, 0);
+        });
 }
 static void schedule_save_locked(void) {
     if (save_scheduled) return;
@@ -261,8 +322,19 @@ id<MTLRenderPipelineState> nvn_cached_render_specialized(id<MTLDevice> device, M
     NSString *signature = (!reject || archive)
         ? render_signature(desc, specialized) : nil;
     BOOL quarantined = signature && quarantine_set &&
-                       [quarantine_set containsObject:signature];
+                       ([quarantine_set containsObject:signature] ||
+                        [quarantine_set containsObject:render_pair_key(desc)]);
     BOOL eligible = archive && !reject && !quarantined;
+    if (archive && (quarantined ||
+        (reject && !strcmp(reject, "bulk-quarantine-color-write-mask-none")))) {
+        bulk_skipped_total++;   // bulk-quarantine: counted, never retried
+        if (bulk_skipped_total == 1 || bulk_skipped_total % 512 == 0)
+            PCLOG("bulk-quarantine skipped=%llu quarantined=%llu reason=%s signature=%s",
+                  bulk_skipped_total, quarantined_total,
+                  quarantined ? "pair-quarantined" : reject,
+                  signature ? signature.UTF8String : "-");
+        aggregate_locked();
+    }
     if (archive && reject && fragmentless_logged < 8) {
         fragmentless_logged++;
         PCLOG("render descriptor not archived reason=%s vertex=%d fragment=%d rasterization=%d signature=%s",
@@ -374,49 +446,79 @@ static NSString *descriptor_signature(id descriptor) {
         return compute_signature(((MTLComputePipelineDescriptor *)descriptor).computeFunction);
     return @"unknown";
 }
-// Serialize-failure quarantine (test5): rebuild this shard's pending
-// segment descriptor by descriptor on top of the retained shard file.
-// Each candidate is serialize-tested; only the poison pipeline(s) are
-// dropped + signature-quarantined, the rest stay in the archive and
-// persist. Returns YES when the rebuilt archive is in place and ready
-// to flush (added adjusted for quarantined drops). Caller holds cache_mu.
+// Serialize-failure quarantine, bulk first (test6): pending descriptors
+// whose pair is already quarantined are dropped in bulk with no
+// serialize-retry. Each remaining candidate is probed ONCE on an empty
+// trial archive (a single pipeline serialize, never retained-file +
+// accepted re-serialize: that was the O(n^2) 25-minute bake), inside
+// its own autorelease pool so trial file descriptors close at once
+// (test6 "Too many open files" latched write_failed). Accepted
+// descriptors are added to the rebuilt archive once; the caller
+// serializes once. Returns YES when the rebuilt archive is ready to
+// flush (added adjusted for drops). Caller holds cache_mu.
 static BOOL quarantine_rebuild_locked(int i, NSString *temp) {
     cache_shard *sh = &shards[i];
     NSArray *pending = sh->pending ? [sh->pending copy] : @[];
     NSMutableArray *accepted = [NSMutableArray array];
-    unsigned dropped = 0;
+    unsigned dropped = 0, bulk_dropped = 0, probes = 0;
+    uint64_t probe_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSString *probe = [cache_dir stringByAppendingPathComponent:
+                       [NSString stringWithFormat:@"pipelines-%d.probe", i]];
     for (id descriptor in pending) {
-        id<MTLBinaryArchive> trial = archive_from_file_locked(i);
-        if (!trial) return NO;
-        BOOL ok = YES;
-        for (id prior in accepted)
-            if (!archive_add_descriptor(trial, prior)) { ok = NO; break; }
-        if (ok && !archive_add_descriptor(trial, descriptor)) ok = NO;
-        NSError *error = nil;
-        if (ok) ok = [trial serializeToURL:[NSURL fileURLWithPath:temp] error:&error];
+        NSString *pair = descriptor_pair_key(descriptor);
+        if (quarantine_set && [quarantine_set containsObject:pair]) {
+            // Bulk-quarantine: proven poison pair, skip every variant.
+            bulk_dropped++; bulk_skipped_total++; dropped++;
+            if (sh->added) sh->added--;
+            continue;
+        }
+        BOOL ok = NO; NSString *why = nil;
+        for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+            @autoreleasepool {
+                NSError *error = nil;
+                MTLBinaryArchiveDescriptor *td = [MTLBinaryArchiveDescriptor new];
+                id<MTLBinaryArchive> trial =
+                    [cache_device newBinaryArchiveWithDescriptor:td error:&error];
+                if (trial && archive_add_descriptor(trial, descriptor))
+                    ok = [trial serializeToURL:[NSURL fileURLWithPath:probe]
+                                         error:&error];
+                why = error ? error.localizedDescription : @"add-rejected";
+                // EMFILE is our FD pressure, not poison: drain + retry once.
+                if (!ok && attempt == 0 &&
+                    [why containsString:@"Too many open files"]) continue;
+                break;
+            }
+        }
+        probes++;
         if (ok) {
             [accepted addObject:descriptor];
         } else {
-            // Poison pipeline: quarantine individually, never the shard.
+            // Poison pipeline: quarantine the whole pair in bulk, never
+            // the shard, never a serialize-retry for its variants.
             NSString *sig = descriptor_signature(descriptor);
             if (!quarantine_set) quarantine_set = [NSMutableSet set];
+            [quarantine_set addObject:pair];
             [quarantine_set addObject:sig];
             quarantined_total++; dropped++;
             if (sh->added) sh->added--;
-            PCLOG("archive quarantine shard=%d dropped=%u quarantined_total=%llu signature=%s error=%s",
-                  i, dropped, quarantined_total, sig.UTF8String,
-                  error ? error.localizedDescription.UTF8String : "add-rejected");
+            PCLOG("archive quarantine shard=%d dropped=%u quarantined_total=%llu pair=%s signature=%s error=%s",
+                  i, dropped, quarantined_total, pair.UTF8String,
+                  sig.UTF8String, why.UTF8String ?: "-");
         }
     }
+    [NSFileManager.defaultManager removeItemAtPath:probe error:nil];
     id<MTLBinaryArchive> rebuilt = archive_from_file_locked(i);
     if (!rebuilt) return NO;
     for (id descriptor in accepted)
         if (!archive_add_descriptor(rebuilt, descriptor)) return NO;
     sh->archive = rebuilt;
     sh->pending = [accepted mutableCopy];
-    PCLOG("archive quarantine rebuild shard=%d pending=%lu accepted=%lu dropped=%u added=%llu saved=%llu",
+    PCLOG("archive quarantine rebuild shard=%d pending=%lu accepted=%lu dropped=%u bulk_dropped=%u probes=%u probe_ms=%llu added=%llu saved=%llu bulk_skipped=%llu",
           i, (unsigned long)pending.count, (unsigned long)accepted.count,
-          dropped, sh->added, sh->saved);
+          dropped, bulk_dropped, probes,
+          (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - probe_t0) / 1000000),
+          sh->added, sh->saved, bulk_skipped_total);
+    (void)temp;
     return YES;
 }
 // Flush one dirty shard. Caller holds cache_mu. Exact failure stage logged.
@@ -443,6 +545,14 @@ static void flush_shard_locked(int i) {
         error = nil;
         if (quarantine_rebuild_locked(i, temp)) {
             ok = [sh->archive serializeToURL:[NSURL fileURLWithPath:temp] error:&error];
+            if (!ok && error &&
+                [error.localizedDescription containsString:@"Too many open files"]) {
+                // FD pressure from trial archives, not poison: pools have
+                // drained by now, retry the one real save once before
+                // write_failed may latch and invalidate the checkpoint.
+                error = nil;
+                ok = [sh->archive serializeToURL:[NSURL fileURLWithPath:temp] error:&error];
+            }
             if (ok) stage = "serialize-after-quarantine";
         }
     }
@@ -495,9 +605,10 @@ void nvn_cache_flush(void) {
         }
         aggregate_locked();
         if (any_saved)
-            PCLOG("saved total added=%llu saved=%llu hits=%llu misses=%llu bypassed=%llu write_failed=%d quarantined=%llu",
+            PCLOG("saved total added=%llu saved=%llu hits=%llu misses=%llu bypassed=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu",
                   stats.added, stats.saved, stats.hits, stats.misses,
-                  stats.bypassed, stats.write_failed, stats.quarantined);
+                  stats.bypassed, stats.write_failed, stats.quarantined,
+                  stats.bulk_skipped);
         // Retain at most the current and most recent previous identity. Only
         // our fixed archive/temp filenames in hash-named directories qualify.
         NSString *parent = cache_dir.stringByDeletingLastPathComponent;
