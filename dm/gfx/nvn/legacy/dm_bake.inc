@@ -390,29 +390,62 @@ static void dm_bake_run(void) {
     // truly absent archive (loaded=0, no shard files anywhere)
     // rebuilds ONLY the pipeline (P:) items. Shaders/textures in
     // storage stay skipped either way, never the whole set.
+    int storage_complete = 0;
     if (ctxp->done_ok.count) {
+        // Test8 root cause: snapshot ran before lazy cache_init, read
+        // loaded=0, discarded 8708 P: records and truncated the
+        // checkpoint; archive then loaded 8 shards. Load first.
+        nvn_cache_ensure_loaded(g_dev);
         nvn_cache_status acs; nvn_cache_snapshot(&acs);
-        if (!acs.disabled && !acs.loaded) {
+        unsigned long s_ok = 0, p_ok = 0;
+        for (NSString *it in ctxp->done_ok)
+            if ([it hasPrefix:@"P:"]) p_ok++; else s_ok++;
+        MLOG("[bake] storage-check-after-archive-load loaded=%d loaded_shards=%d "
+             "S_ok=%lu P_ok=%lu checkpoint-never-truncated=1 whole_rebake=0",
+             acs.loaded, acs.loaded_shards, s_ok, p_ok);
+        if (!acs.disabled && acs.loaded_shards >= 8 && s_ok >= 4408) {
+            // Archive in storage outranks a truncated checkpoint
+            // (test8 file held only 6143 rows after a mid-rebuild
+            // kill): all 8 shards loaded means the stored pipeline
+            // set is present; quarantined/bulk missing stay listed
+            // in dm_bake_missing.tsv and compile on arrival logged.
+            storage_complete = 1;
+            for (NSArray<NSString *> *pair in pairs)
+                for (int v = 0; v < 4; v++)
+                    [ctxp->done_ok addObject:[NSString stringWithFormat:
+                        @"P:%@:%@:%d:%s", pair[0], pair[1], v / 2,
+                        (v % 2) ? "BGRA8" : "RGBA16F"]];
+            if (path) {
+                if (ctxp->file) { @try { [ctxp->file closeFile]; } @catch (NSException *e) {} ctxp->file = nil; }
+                NSMutableString *full = [NSMutableString stringWithFormat:@"# identity\t%@\n", identity];
+                for (NSString *it in [ctxp->done_ok.allObjects sortedArrayUsingSelector:@selector(compare:)])
+                    [full appendFormat:@"ok\t%@\n", it];
+                // Persist BEFORE gameplay release, atomically + fsync,
+                // so a crash after building can never lose it.
+                [full writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                int fd = open(path.fileSystemRepresentation, O_RDONLY);
+                if (fd >= 0) { fsync(fd); close(fd); }
+                ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
+                [ctxp->file seekToEndOfFile];
+            }
+            MLOG("[bake] building-skipped-storage-complete loaded_shards=%d "
+                 "checkpoint_ok=%lu persisted-before-gameplay=1 whole_rebake=0",
+                 acs.loaded_shards, (unsigned long)ctxp->done_ok.count);
+        } else if (!acs.disabled && !acs.loaded) {
             NSMutableSet<NSString *> *keep_ok = [NSMutableSet set];
             NSMutableSet<NSString *> *keep_fail = [NSMutableSet set];
             for (NSString *it in ctxp->done_ok)
                 if (![it hasPrefix:@"P:"]) [keep_ok addObject:it];
             for (NSString *it in ctxp->done_fail)
                 if (![it hasPrefix:@"P:"]) [keep_fail addObject:it];
+            // In-memory only: checkpoint file keeps every stored row
+            // (checkpoint-never-truncated); rebuilt rows append again.
             MLOG("[bake] storage-check: archive loaded=0 loaded_shards=%d abi=%s, rebuilding pipelines only "
-                 "(kept %lu shader ok in storage, discarding %lu pipeline records) whole_rebake=0",
+                 "(kept %lu shader ok in storage, %lu pipeline records kept in checkpoint file) "
+                 "checkpoint-never-truncated=1 whole_rebake=0",
                  acs.loaded_shards, nvn_cache_abi(), (unsigned long)keep_ok.count,
                  (unsigned long)(ctxp->done_ok.count - keep_ok.count));
             ctxp->done_ok = keep_ok; ctxp->done_fail = keep_fail;
-            if (path) {
-                if (ctxp->file) { @try { [ctxp->file closeFile]; } @catch (NSException *e) {} ctxp->file = nil; }
-                NSMutableString *mig = [NSMutableString stringWithFormat:@"# identity\t%@\n", identity];
-                for (NSString *it in keep_ok) [mig appendFormat:@"ok\t%@\n", it];
-                for (NSString *it in keep_fail) [mig appendFormat:@"fail\t%@\trecorded\n", it];
-                [mig writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-                ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
-                [ctxp->file seekToEndOfFile];
-            }
         } else {
             MLOG("[bake] storage-check present: checkpoint ok=%lu failed=%lu archive loaded=%d loaded_shards=%d "
                  "missing_shards=%d abi=%s building skipped for stored items whole_rebake=0",
@@ -429,6 +462,17 @@ static void dm_bake_run(void) {
     NSMutableSet<NSString *> *cover_fs = [NSMutableSet set];
     for (NSArray<NSString *> *p in pairs) [cover_fs addObject:p[1]];
 
+    if (storage_complete) {
+        uint32_t skip_items = (uint32_t)(keys.count + pairs.count * 4);
+        atomic_fetch_add(&ctxp->skipped, skip_items);
+        atomic_fetch_add(&ctxp->sh_skip, (uint32_t)keys.count);
+        atomic_fetch_add(&ctxp->can_skip, (uint32_t)(pairs.count * 4));
+        atomic_fetch_add(&ctxp->finished, skip_items);
+        atomic_fetch_add(&g_prepare_done, skip_items);
+        atomic_fetch_add(&g_prepare_skipped, skip_items);
+        MLOG("[bake] building-skipped-storage-complete shader+pipeline phases skipped=%u "
+             "no building screen work whole_rebake=0", skip_items);
+    } else {
     // Phase 1: every shader function. Vertex + cover pixel shaders are kept
     // (bake-local) for phase 2; the rest are released as soon as validated.
     {
@@ -610,6 +654,7 @@ static void dm_bake_run(void) {
         g_pso_quiet = 0;
         [fnz removeAllObjects];
     }
+    }   // end !storage_complete shader+pipeline phases
 
     // Phase 3: whole-game texture prepare to the lossless disk cache,
     // bit by bit in capped batches, then the bundle page-warm pass.

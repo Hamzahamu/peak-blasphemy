@@ -33,6 +33,10 @@ int nvn_cache_stop_for_shell(uint64_t timeout_ns);
 // only the missing pipelines, never the whole set. Poison/quarantine
 // drops are permanent honest missing and are not listed here.
 NSArray<NSString *> *nvn_cache_retry_labels(void);
+// Force archive load (adopt + open shards) before any storage check.
+// Test8: snapshot before first pipeline lookup read loaded=0 and the
+// bake discarded 8708 stored pipeline records, then loaded_shards=8.
+void nvn_cache_ensure_loaded(id<MTLDevice> device);
 id<MTLRenderPipelineState> nvn_cached_render(id<MTLDevice> device, MTLRenderPipelineDescriptor *desc, NSError **error);
 id<MTLRenderPipelineState> nvn_cached_render_specialized(id<MTLDevice> device, MTLRenderPipelineDescriptor *desc, int specialized, NSError **error);
 id<MTLComputePipelineState> nvn_cached_compute(id<MTLDevice> device, id<MTLFunction> function, NSError **error);

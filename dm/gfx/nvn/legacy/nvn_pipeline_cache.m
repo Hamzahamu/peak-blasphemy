@@ -488,6 +488,10 @@ id<MTLComputePipelineState> nvn_cached_compute(id<MTLDevice> device, id<MTLFunct
     }
     return result;
 }
+void nvn_cache_ensure_loaded(id<MTLDevice> device) {
+    if (!device) return;
+    pthread_mutex_lock(&cache_mu); cache_init(device); pthread_mutex_unlock(&cache_mu);
+}
 void nvn_cache_snapshot(nvn_cache_status *out) {
     // UI polling must never wait behind a compiler or a disk serialization.
     static _Thread_local nvn_cache_status last;
