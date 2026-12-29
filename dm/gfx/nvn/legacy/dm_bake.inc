@@ -134,18 +134,33 @@ static NSString *dm_bake_digest(NSData *data) {
 static NSString *dm_bake_identity(NSString *pairs_path) {
     char osbuild[128] = {0}; size_t size = sizeof osbuild;
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
-    // bake-v5: identity also covers the texture manifest hash, the
-    // disk-cache format version, and the pipeline archive CACHE_ABI
-    // (test5 audit: an ABI bump alone could skip the bake with an empty
-    // archive and compile on arrival). Any change rebakes instead of
-    // skipping on a stale checkpoint. Saves untouched.
+    // bake-v6 (Hamza order 2026-12-29: build only first launch, later
+    // launches check storage): identity covers device/OS/chain/tables/
+    // texture manifest, but NOT the pipeline archive CACHE_ABI. An ABI
+    // bump empties only the pipeline archive, so only P: items rebuild
+    // (archive-loaded check below discards P: alone); shaders/textures
+    // already in storage are never rebuilt for an archive change.
+    NSString *raw = [NSString stringWithFormat:@"bake-v6\t%s\t%s\t%llu\t%s\t%@\t%@\t%@\t%d",
+        DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
+        (unsigned long long)g_dev.registryID, osbuild,
+        dm_bake_digest([NSData dataWithContentsOfFile:g_shmap_path]),
+        dm_bake_digest([NSData dataWithContentsOfFile:pairs_path]),
+        dm_texcache_manifest_digest(), dm_texcache_cache_version()];
+    return dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
+}
+// Legacy bake-v5 identity (folded CACHE_ABI pso-12) so a build already
+// in storage from the previous IPA is recognised and migrated, not
+// rebuilt whole on upgrade.
+static NSString *dm_bake_identity_legacy_v5(NSString *pairs_path) {
+    char osbuild[128] = {0}; size_t size = sizeof osbuild;
+    sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
     NSString *raw = [NSString stringWithFormat:@"bake-v5\t%s\t%s\t%llu\t%s\t%@\t%@\t%@\t%d\t%s",
         DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
         (unsigned long long)g_dev.registryID, osbuild,
         dm_bake_digest([NSData dataWithContentsOfFile:g_shmap_path]),
         dm_bake_digest([NSData dataWithContentsOfFile:pairs_path]),
         dm_texcache_manifest_digest(), dm_texcache_cache_version(),
-        nvn_cache_abi()];
+        "nvn-ios17-pso-12"];
     return dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
@@ -304,7 +319,14 @@ static void dm_bake_run(void) {
         NSString *old = [NSString stringWithContentsOfFile:path
                                                   encoding:NSUTF8StringEncoding error:nil];
         NSArray<NSString *> *lines = [old componentsSeparatedByString:@"\n"];
-        if (lines.count && [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:identity]]) {
+        int identity_match = lines.count &&
+            [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:identity]];
+        int legacy_match = !identity_match && lines.count &&
+            [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:
+                dm_bake_identity_legacy_v5(pairs_path)]];
+        if (identity_match || legacy_match) {
+            if (legacy_match)
+                MLOG("[bake] storage-check: legacy bake-v5 checkpoint recognised, migrating (no whole rebuild)");
             for (NSString *line in lines) {
                 NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
                 if (c.count >= 2 && [c[0] isEqualToString:@"ok"]) [ctxp->done_ok addObject:c[1]];
@@ -325,28 +347,41 @@ static void dm_bake_run(void) {
     } else MLOG("[RED] [bake] no DM_SAVE: checkpoint unavailable, bake runs but cannot resume");
 
     // Checkpoint skip is honest only if the archive it claims persisted
-    // is actually loaded from disk. Identity now folds CACHE_ABI in,
-    // but a deleted/rejected archive dir must also rebake, not skip in
-    // ~2s and compile on arrival (test5 building-persistence rule).
+    // is actually loaded from disk. A deleted/rejected/new-ABI archive
+    // dir rebuilds ONLY the pipeline (P:) items; shader (S:) items and
+    // textures already in storage stay skipped (Hamza 2026-12-29:
+    // check storage, rebuild only what is missing, never the whole set).
     if (ctxp->done_ok.count) {
         nvn_cache_status acs; nvn_cache_snapshot(&acs);
         if (!acs.disabled && !acs.loaded) {
-            MLOG("[RED] [bake] checkpoint claims %lu ok but archive loaded=0 "
-                 "(abi=%s): discarding resume, rebaking the whole set",
-                 (unsigned long)ctxp->done_ok.count, nvn_cache_abi());
-            [ctxp->done_ok removeAllObjects];
-            [ctxp->done_fail removeAllObjects];
+            NSMutableSet<NSString *> *keep_ok = [NSMutableSet set];
+            NSMutableSet<NSString *> *keep_fail = [NSMutableSet set];
+            for (NSString *it in ctxp->done_ok)
+                if (![it hasPrefix:@"P:"]) [keep_ok addObject:it];
+            for (NSString *it in ctxp->done_fail)
+                if (![it hasPrefix:@"P:"]) [keep_fail addObject:it];
+            MLOG("[bake] storage-check: archive loaded=0 abi=%s, rebuilding pipelines only "
+                 "(kept %lu shader ok in storage, discarding %lu pipeline records)",
+                 nvn_cache_abi(), (unsigned long)keep_ok.count,
+                 (unsigned long)(ctxp->done_ok.count - keep_ok.count));
+            ctxp->done_ok = keep_ok; ctxp->done_fail = keep_fail;
             if (path) {
                 if (ctxp->file) { @try { [ctxp->file closeFile]; } @catch (NSException *e) {} ctxp->file = nil; }
-                [[NSString stringWithFormat:@"# identity\t%@\n", identity]
-                    writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                NSMutableString *mig = [NSMutableString stringWithFormat:@"# identity\t%@\n", identity];
+                for (NSString *it in keep_ok) [mig appendFormat:@"ok\t%@\n", it];
+                for (NSString *it in keep_fail) [mig appendFormat:@"fail\t%@\trecorded\n", it];
+                [mig writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
                 ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
                 [ctxp->file seekToEndOfFile];
             }
         } else {
-            MLOG("[bake] checkpoint resume archive loaded=%d abi=%s: second-launch skip is persisted",
-                 acs.loaded, nvn_cache_abi());
+            MLOG("[bake] storage-check present: checkpoint ok=%lu failed=%lu archive loaded=%d abi=%s "
+                 "building skipped for stored items",
+                 (unsigned long)ctxp->done_ok.count,
+                 (unsigned long)ctxp->done_fail.count, acs.loaded, nvn_cache_abi());
         }
+    } else {
+        MLOG("[bake] storage-check: no stored build found, first-launch building");
     }
     int workers = dm_bake_workers();
     NSMutableDictionary<NSString *, NvShader *> *keep = [NSMutableDictionary dictionary];

@@ -645,6 +645,7 @@ static void dm_texcache_build_and_warm(void) {
     NSString *ckpt_path = [docs stringByAppendingPathComponent:@"dm_texcache_checkpoint.tsv"];
     NSMutableSet<NSString *> *done_ok = [NSMutableSet set];
     int ckpt_complete = 0;
+    uint64_t ckpt_skip_unknown = 0, ckpt_skip_nosource = 0, ckpt_fail = 0;
     NSString *old = [NSString stringWithContentsOfFile:ckpt_path
                                               encoding:NSUTF8StringEncoding error:nil];
     NSArray<NSString *> *old_lines = [old componentsSeparatedByString:@"\n"];
@@ -654,11 +655,52 @@ static void dm_texcache_build_and_warm(void) {
             NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
             if (c.count >= 2 && [c[0] isEqualToString:@"ok"]) [done_ok addObject:c[1]];
             else if (c.count >= 1 && [c[0] isEqualToString:@"# complete"]) ckpt_complete = 1;
+            else if (c.count >= 3 && [c[0] isEqualToString:@"skip"]) {
+                if ([c[2] hasPrefix:@"unknown"]) ckpt_skip_unknown++;
+                else ckpt_skip_nosource++;
+            }
+            else if (c.count >= 2 && [c[0] isEqualToString:@"fail"]) ckpt_fail++;
         }
         MLOG("[texcache] checkpoint resume: %lu ok recorded complete=%d",
              (unsigned long)done_ok.count, ckpt_complete);
     } else if (old.length)
         MLOG("[texcache] checkpoint identity changed (manifest/cache-format/romfs): rebuilding texture cache");
+    // Storage check (Hamza 2026-12-29): a complete checkpoint whose
+    // every cache file is present in storage means NO texture rebuild,
+    // no per-row header re-read, no romfs page-warm this launch. Only
+    // stat() existence is checked; any missing file falls through to
+    // the normal path, which rebuilds only the missing rows.
+    if (ckpt_complete && done_ok.count) {
+        uint64_t present = 0, missing_files = 0;
+        for (NSString *sha in done_ok) {
+            struct stat st;
+            if (!stat(dm_tc_cache_path(dir, sha.UTF8String).fileSystemRepresentation, &st)
+                && st.st_size > 0) present++;
+            else missing_files++;
+        }
+        if (!missing_files) {
+            g_tc_stats.ckpt_complete = 1;
+            g_tc_stats.build_total = g_tc_nrows;
+            g_tc_stats.build_done = g_tc_nrows;
+            g_tc_stats.resume_verified = done_ok.count;
+            g_tc_stats.skipped_unknown = ckpt_skip_unknown;
+            g_tc_stats.skipped_nosource = ckpt_skip_nosource;
+            g_tc_stats.failed = ckpt_fail;
+            uint32_t warm_rows = g_cov_nrows ? g_cov_nrows : g_tc_nbundles;
+            g_tc_stats.warm_total = warm_rows;
+            g_tc_stats.warm_done = 0;   // page-warm skipped: storage present, honest 0
+            for (uint32_t i = 0; i < g_tc_nrows + warm_rows; i++) dm_tc_prepare_tick(2);
+            if (romfs_fd >= 0) close(romfs_fd);
+            MLOG("[texcache] storage-check present: %llu cache files in storage, "
+                 "texture building skipped, page-warm skipped (first launch only)",
+                 (unsigned long long)present);
+            dm_tc_ram("texcache-after");
+            return;
+        }
+        MLOG("[texcache] storage-check: %llu cache files missing, rebuilding only missing rows",
+             (unsigned long long)missing_files);
+        ckpt_complete = 0;
+    }
     FILE *ckpt = NULL;
     if (!ckpt_complete) {
         ckpt = fopen(ckpt_path.fileSystemRepresentation, done_ok.count ? "a" : "w");

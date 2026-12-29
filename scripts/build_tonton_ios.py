@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 25  # v25: test6 bulk-quarantine bake fix
+OVERLAY_VERSION = 26  # v26: storage-check first-launch-only building
 
 
 def say(message):
