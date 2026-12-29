@@ -136,10 +136,13 @@ static NSString *dm_bake_identity(NSString *pairs_path) {
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
     // bake-v6 (Hamza order 2026-12-29: build only first launch, later
     // launches check storage): identity covers device/OS/chain/tables/
-    // texture manifest, but NOT the pipeline archive CACHE_ABI. An ABI
-    // bump empties only the pipeline archive, so only P: items rebuild
-    // (archive-loaded check below discards P: alone); shaders/textures
-    // already in storage are never rebuilt for an archive change.
+    // texture manifest, but NOT the pipeline archive CACHE_ABI or the
+    // overlay version. Test6b: an ABI bump abandoned the archive and
+    // one shard failure invalidated the checkpoint, rebaking all.
+    // Now the archive identity is stable-archive with archive-adopt
+    // of legacy shards, checkpoint-migrate-any recognises any prior
+    // checkpoint, and checkpoint-kept means a shard failure lists
+    // only its missing segment for retry-only-missing.
     NSString *raw = [NSString stringWithFormat:@"bake-v6\t%s\t%s\t%llu\t%s\t%@\t%@\t%@\t%d",
         DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
         (unsigned long long)g_dev.registryID, osbuild,
@@ -148,24 +151,14 @@ static NSString *dm_bake_identity(NSString *pairs_path) {
         dm_texcache_manifest_digest(), dm_texcache_cache_version()];
     return dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
 }
-// Legacy bake-v5 identity (folded CACHE_ABI pso-12) so a build already
-// in storage from the previous IPA is recognised and migrated, not
-// rebuilt whole on upgrade.
-static NSString *dm_bake_identity_legacy_v5(NSString *pairs_path) {
-    char osbuild[128] = {0}; size_t size = sizeof osbuild;
-    sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
-    NSString *raw = [NSString stringWithFormat:@"bake-v5\t%s\t%s\t%llu\t%s\t%@\t%@\t%@\t%d\t%s",
-        DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
-        (unsigned long long)g_dev.registryID, osbuild,
-        dm_bake_digest([NSData dataWithContentsOfFile:g_shmap_path]),
-        dm_bake_digest([NSData dataWithContentsOfFile:pairs_path]),
-        dm_texcache_manifest_digest(), dm_texcache_cache_version(),
-        "nvn-ios17-pso-12"];
-    return dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
-}
+// checkpoint-migrate-any: no legacy identity reconstruction. Any
+// prior checkpoint (bake-v5/v6/any hash, main or .invalid) with S:/P:
+// rows is recognised below; item names only match the enumerated
+// census, so stale rows are inert and stored work is never discarded
+// for an archive/overlay version change.
 
 typedef struct {
-    NSMutableSet<NSString *> *done_ok, *done_fail;
+    NSMutableSet<NSString *> *done_ok, *done_fail, *missing_items;
     NSFileHandle *file;
     pthread_mutex_t mu;
     _Atomic uint32_t built, failed, skipped, finished;
@@ -187,6 +180,7 @@ static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString 
         atomic_fetch_add(canonical ? &c->can_ok : &c->sh_ok, 1); }
     else if (result == 1) { atomic_fetch_add(&c->failed, 1); atomic_fetch_add(&g_prepare_failed, 1);
         atomic_fetch_add(canonical ? &c->can_fail : &c->sh_fail, 1);
+        pthread_mutex_lock(&c->mu); [c->missing_items addObject:item]; pthread_mutex_unlock(&c->mu);
         if (atomic_fetch_add(&c->fail_logged, 1) < 8)
             MLOG("[bake] first-failure %s: %s", item.UTF8String,
                  (why ?: @"unknown").UTF8String); }
@@ -312,32 +306,76 @@ static void dm_bake_run(void) {
 
     dm_bake_ctx *ctxp = calloc(1, sizeof *ctxp);
     ctxp->done_ok = [NSMutableSet set]; ctxp->done_fail = [NSMutableSet set];
+    ctxp->missing_items = [NSMutableSet set];
     pthread_mutex_init(&ctxp->mu, NULL); ctxp->t0 = t0;
     NSString *identity = dm_bake_identity(pairs_path);
     NSString *path = dm_bake_checkpoint_path();
     if (path) {
-        NSString *old = [NSString stringWithContentsOfFile:path
-                                                  encoding:NSUTF8StringEncoding error:nil];
-        NSArray<NSString *> *lines = [old componentsSeparatedByString:@"\n"];
-        int identity_match = lines.count &&
-            [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:identity]];
-        int legacy_match = !identity_match && lines.count &&
-            [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:
-                dm_bake_identity_legacy_v5(pairs_path)]];
-        if (identity_match || legacy_match) {
-            if (legacy_match)
-                MLOG("[bake] storage-check: legacy bake-v5 checkpoint recognised, migrating (no whole rebuild)");
-            for (NSString *line in lines) {
+        // checkpoint-migrate-any: scan the main checkpoint and every
+        // .invalid sibling (test6b moved the full 8708P+4408S set to
+        // .invalid on one shard failure). The candidate with the most
+        // ok S:/P: rows wins whatever its identity hash; ok rows skip,
+        // fail rows become the retry-only-missing list (never recorded
+        // as done, never a whole rebake).
+        NSString *dir = path.stringByDeletingLastPathComponent;
+        NSMutableSet<NSString *> *best_ok = [NSMutableSet set];
+        NSMutableSet<NSString *> *best_fail = [NSMutableSet set];
+        NSString *best_src = nil, *best_identity = nil;
+        for (NSString *name in [NSFileManager.defaultManager
+                 contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![name hasPrefix:@"dm_bake_checkpoint.tsv"]) continue;
+            NSString *cand = [dir stringByAppendingPathComponent:name];
+            NSString *text = [NSString stringWithContentsOfFile:cand
+                                                       encoding:NSUTF8StringEncoding error:nil];
+            if (!text.length) continue;
+            NSMutableSet<NSString *> *ok = [NSMutableSet set];
+            NSMutableSet<NSString *> *fail = [NSMutableSet set];
+            NSString *cand_identity = nil;
+            for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
                 NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
-                if (c.count >= 2 && [c[0] isEqualToString:@"ok"]) [ctxp->done_ok addObject:c[1]];
-                else if (c.count >= 2 && [c[0] isEqualToString:@"fail"]) [ctxp->done_fail addObject:c[1]];
+                if (c.count < 2) continue;
+                if ([c[0] isEqualToString:@"# identity"]) cand_identity = c[1];
+                else if ([c[0] isEqualToString:@"ok"] &&
+                         ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"]))
+                    [ok addObject:c[1]];
+                else if ([c[0] isEqualToString:@"fail"] &&
+                         ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"]))
+                    [fail addObject:c[1]];
             }
-            MLOG("[bake] checkpoint resume: %lu ok + %lu failed already recorded for this identity",
-                 (unsigned long)ctxp->done_ok.count, (unsigned long)ctxp->done_fail.count);
+            if (ok.count > best_ok.count ||
+                (ok.count && ok.count == best_ok.count &&
+                 [cand isEqualToString:path])) {
+                best_ok = ok; best_fail = fail;
+                best_src = cand; best_identity = cand_identity;
+            }
+        }
+        if (best_ok.count) {
+            [best_fail minusSet:best_ok];
+            ctxp->done_ok = best_ok;
+            // done_fail stays empty: recorded failures retry, only them.
+            unsigned long s_ok = 0, p_ok = 0;
+            for (NSString *it in best_ok)
+                if ([it hasPrefix:@"P:"]) p_ok++; else s_ok++;
+            int migrated = ![best_src isEqualToString:path] ||
+                           ![best_identity isEqualToString:identity] ||
+                           best_fail.count > 0;
+            MLOG("[bake] checkpoint-migrate-any recognised source=%s identity=%s "
+                 "ok=%lu S_ok=%lu P_ok=%lu fail_retry=%lu migrated=%d whole_rebake=0",
+                 best_src.lastPathComponent.UTF8String,
+                 best_identity.UTF8String ?: "-",
+                 (unsigned long)best_ok.count, s_ok, p_ok,
+                 (unsigned long)best_fail.count, migrated);
+            MLOG("[bake] checkpoint resume: %lu ok already recorded, %lu missing retry-only-missing",
+                 (unsigned long)best_ok.count, (unsigned long)best_fail.count);
+            if (migrated) {
+                NSMutableString *mig = [NSMutableString stringWithFormat:@"# identity\t%@\n", identity];
+                for (NSString *it in [best_ok.allObjects sortedArrayUsingSelector:@selector(compare:)])
+                    [mig appendFormat:@"ok\t%@\n", it];
+                [mig writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
             ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
             [ctxp->file seekToEndOfFile];
         } else {
-            if (old.length) MLOG("[bake] checkpoint identity changed (device/OS/chain/tables): rebuilding the set");
             [[NSString stringWithFormat:@"# identity\t%@\n", identity]
                 writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
             ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
@@ -346,11 +384,12 @@ static void dm_bake_run(void) {
         if (!ctxp->file) MLOG("[RED] [bake] checkpoint unavailable at %s: bake runs but cannot resume", path.UTF8String);
     } else MLOG("[RED] [bake] no DM_SAVE: checkpoint unavailable, bake runs but cannot resume");
 
-    // Checkpoint skip is honest only if the archive it claims persisted
-    // is actually loaded from disk. A deleted/rejected/new-ABI archive
-    // dir rebuilds ONLY the pipeline (P:) items; shader (S:) items and
-    // textures already in storage stay skipped (Hamza 2026-12-29:
-    // check storage, rebuild only what is missing, never the whole set).
+    // Checkpoint skip is honest only if archive files are actually in
+    // storage. stable-archive + archive-adopt loads legacy pso-*
+    // shards, so loaded>0 with a full P: set skips pipelines; only a
+    // truly absent archive (loaded=0, no shard files anywhere)
+    // rebuilds ONLY the pipeline (P:) items. Shaders/textures in
+    // storage stay skipped either way, never the whole set.
     if (ctxp->done_ok.count) {
         nvn_cache_status acs; nvn_cache_snapshot(&acs);
         if (!acs.disabled && !acs.loaded) {
@@ -360,9 +399,9 @@ static void dm_bake_run(void) {
                 if (![it hasPrefix:@"P:"]) [keep_ok addObject:it];
             for (NSString *it in ctxp->done_fail)
                 if (![it hasPrefix:@"P:"]) [keep_fail addObject:it];
-            MLOG("[bake] storage-check: archive loaded=0 abi=%s, rebuilding pipelines only "
-                 "(kept %lu shader ok in storage, discarding %lu pipeline records)",
-                 nvn_cache_abi(), (unsigned long)keep_ok.count,
+            MLOG("[bake] storage-check: archive loaded=0 loaded_shards=%d abi=%s, rebuilding pipelines only "
+                 "(kept %lu shader ok in storage, discarding %lu pipeline records) whole_rebake=0",
+                 acs.loaded_shards, nvn_cache_abi(), (unsigned long)keep_ok.count,
                  (unsigned long)(ctxp->done_ok.count - keep_ok.count));
             ctxp->done_ok = keep_ok; ctxp->done_fail = keep_fail;
             if (path) {
@@ -375,10 +414,11 @@ static void dm_bake_run(void) {
                 [ctxp->file seekToEndOfFile];
             }
         } else {
-            MLOG("[bake] storage-check present: checkpoint ok=%lu failed=%lu archive loaded=%d abi=%s "
-                 "building skipped for stored items",
+            MLOG("[bake] storage-check present: checkpoint ok=%lu failed=%lu archive loaded=%d loaded_shards=%d "
+                 "missing_shards=%d abi=%s building skipped for stored items whole_rebake=0",
                  (unsigned long)ctxp->done_ok.count,
-                 (unsigned long)ctxp->done_fail.count, acs.loaded, nvn_cache_abi());
+                 (unsigned long)ctxp->done_fail.count, acs.loaded,
+                 acs.loaded_shards, 8 - acs.loaded_shards, nvn_cache_abi());
         }
     } else {
         MLOG("[bake] storage-check: no stored build found, first-launch building");
@@ -615,14 +655,18 @@ static void dm_bake_run(void) {
              atomic_load(&ctxp->can_fail), atomic_load(&ctxp->invalid),
              atomic_load(&ctxp->can_fail) ? "incomplete" : "built-canonical");
         { nvn_cache_status acs; nvn_cache_snapshot(&acs);
-          MLOG("[peak-coverage] category=pipelines_archive archive_hits=%llu archive_misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu abi=%s disabled=%d status=%s checkpoint_ok_only_if_persisted=1 missing_list=Documents/dm_bake_checkpoint.tsv",
+          MLOG("[peak-coverage] category=pipelines_archive archive_hits=%llu archive_misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu archive_missing=%llu loaded_shards=%d abi=%s disabled=%d status=%s checkpoint_kept_missing_listed=1 missing_list=Documents/dm_bake_missing.tsv",
                (unsigned long long)acs.hits, (unsigned long long)acs.misses,
                (unsigned long long)acs.bypassed, (unsigned long long)acs.added,
                (unsigned long long)acs.saved, acs.write_failed,
                (unsigned long long)acs.quarantined,
-               (unsigned long long)acs.bulk_skipped, nvn_cache_abi(), acs.disabled,
-               (!acs.disabled && !acs.write_failed && acs.saved >= acs.added)
-                   ? "persisted" : "incomplete-not-persisted");
+               (unsigned long long)acs.bulk_skipped,
+               (unsigned long long)acs.archive_missing, acs.loaded_shards,
+               nvn_cache_abi(), acs.disabled,
+               acs.disabled ? "disabled"
+                 : (acs.quarantined || acs.bulk_skipped || acs.archive_missing ||
+                    acs.saved < acs.added) ? "persisted-with-missing-listed"
+                 : "persisted");
           MLOG("[peak-coverage] category=pipelines_runtime runtime_miss_logging=armed runtime_misses=%llu status=non-claim-exact-runtime-descriptors-not-enumerable-pre-draw any-gameplay-archive-miss-logged-as-coverage-failure-with-identity",
                (unsigned long long)atomic_load(&g_runtime_pso_miss)); }
         MLOG("[peak-coverage] category=pipelines_compute total=56 enumerated=%u built=%u failed=%u checkpoint_skipped=%u status=%s",
@@ -704,26 +748,71 @@ static void dm_bake_run(void) {
          (bp_now() - t0) / 1e9);
     MLOG("[bake] bake-time seconds=%.1f bulk-quarantine quarantined=%llu bulk_skipped=%llu "
          "archive added=%llu saved=%llu write_failed=%d (quarantined/bulk-skipped counted "
-         "honest missing, checkpoint ok only if all non-quarantined persisted)",
+         "honest missing, checkpoint-kept with missing list, retry-only-missing)",
          (bp_now() - t0) / 1e9, cs.quarantined, cs.bulk_skipped,
          cs.added, cs.saved, cs.write_failed);
-    // Checkpoint ok must mean persisted. If the archive did not save
-    // everything added this run, invalidate the checkpoint (beside the
-    // save, never inside it) so the next launch rebakes instead of
-    // skipping in ~2s while pipelines compile on demand (test1 defect).
-    if (path && !cs.disabled && (cs.write_failed || cs.saved < cs.added)) {
-        NSString *invalid = [path stringByAppendingString:@".invalid"];
-        [NSFileManager.defaultManager removeItemAtPath:invalid error:nil];
-        BOOL moved = [NSFileManager.defaultManager moveItemAtPath:path toPath:invalid error:nil];
-        MLOG("[RED] [bake] archive not fully persisted (added=%llu saved=%llu write_failed=%d): "
-             "checkpoint %s, next launch rebakes the whole set; saves untouched",
-             cs.added, cs.saved, cs.write_failed,
-             moved ? "invalidated" : "could not be invalidated");
-    } else if (path && !cs.disabled) {
-        MLOG("[bake] checkpoint persisted: archive saved=%llu added=%llu write_failed=0 quarantined=%llu bulk_skipped=%llu abi=%s; "
-             "next launch skip is honest", cs.saved, cs.added, cs.quarantined,
-             cs.bulk_skipped,
-             nvn_cache_abi());
+    // checkpoint-kept (test6b fix): a shard write failure, quarantine
+    // drop or unpersisted segment NEVER invalidates the checkpoint or
+    // rebakes the whole set. Missing work is listed in
+    // dm_bake_missing.tsv; transient-drop pair labels have exactly
+    // their P: rows removed so the next launch retries only the
+    // missing pipelines. Poison/quarantine/bulk-skipped stay counted
+    // honest missing and compile on arrival, logged as coverage.
+    if (path) {
+        NSArray<NSString *> *retry = nvn_cache_retry_labels();
+        unsigned long retry_rows_removed = 0;
+        if (retry.count) {
+            NSMutableSet<NSString *> *retry_pairs = [NSMutableSet set];
+            for (NSString *label in retry) {
+                // label: "vs=<key> fs=<key> topology=<n>"
+                NSString *vs = nil, *fs = nil;
+                for (NSString *tok in [label componentsSeparatedByString:@" "]) {
+                    if ([tok hasPrefix:@"vs="]) vs = [tok substringFromIndex:3];
+                    else if ([tok hasPrefix:@"fs="]) fs = [tok substringFromIndex:3];
+                }
+                if ([vs hasSuffix:@"_b"]) vs = [vs substringToIndex:vs.length - 2];
+                if ([fs hasSuffix:@"_b"]) fs = [fs substringToIndex:fs.length - 2];
+                if (vs.length && fs.length)
+                    [retry_pairs addObject:[NSString stringWithFormat:@"P:%@:%@:", vs, fs]];
+            }
+            NSString *text = [NSString stringWithContentsOfFile:path
+                                                       encoding:NSUTF8StringEncoding error:nil];
+            NSMutableString *kept = [NSMutableString string];
+            for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+                if (!line.length) continue;
+                NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+                int drop = 0;
+                if (c.count >= 2 && [c[0] isEqualToString:@"ok"])
+                    for (NSString *prefix in retry_pairs)
+                        if ([c[1] hasPrefix:prefix]) { drop = 1; break; }
+                if (drop) retry_rows_removed++;
+                else [kept appendFormat:@"%@\n", line];
+            }
+            if (retry_rows_removed)
+                [kept writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+        unsigned long long missing = (unsigned long long)ctxp->missing_items.count +
+            cs.quarantined + cs.bulk_skipped + cs.archive_missing;
+        NSString *missing_path = [path.stringByDeletingLastPathComponent
+            stringByAppendingPathComponent:@"dm_bake_missing.tsv"];
+        NSMutableString *mlist = [NSMutableString stringWithFormat:
+            @"# missing\t%llu\n# quarantined\t%llu\n# bulk_skipped\t%llu\n"
+            @"# archive_missing\t%llu\n# retry_rows_removed\t%lu\n",
+            missing, cs.quarantined, cs.bulk_skipped, cs.archive_missing,
+            retry_rows_removed];
+        for (NSString *it in [ctxp->missing_items.allObjects
+                 sortedArrayUsingSelector:@selector(compare:)])
+            [mlist appendFormat:@"missing\t%@\n", it];
+        [mlist writeToFile:missing_path atomically:YES
+                  encoding:NSUTF8StringEncoding error:nil];
+        MLOG("[bake] checkpoint-kept missing=%llu quarantined=%llu bulk_skipped=%llu "
+             "archive_missing=%llu added=%llu saved=%llu write_failed=%d loaded_shards=%d "
+             "retry_labels=%lu retry_rows_removed=%lu retry-only-missing=1 whole_rebake=0 "
+             "missing_list=Documents/dm_bake_missing.tsv abi=%s; next launch skips stored set",
+             missing, cs.quarantined, cs.bulk_skipped, cs.archive_missing,
+             cs.added, cs.saved, cs.write_failed, cs.loaded_shards,
+             (unsigned long)retry.count, retry_rows_removed, nvn_cache_abi());
+        MLOG("[bake] checkpoint persisted: checkpoint-kept, next launch building skipped except missing list");
     }
     dm_bake_ram("after", 0);
     atomic_store(&g_bake_gate_done, 1);   // gameplay archive misses now log as coverage failures

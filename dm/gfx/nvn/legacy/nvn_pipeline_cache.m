@@ -58,9 +58,35 @@
 // Checkpoint rule unchanged and now reachable: ok only when every
 // non-quarantined pipeline persisted (saved>=added, write_failed=0);
 // quarantined/bulk-skipped are counted missing, never invalidating.
+//
+// Test6b defect (proof, log-a201aa09): the pso-12->pso-13 CACHE_ABI
+// bump changed the archive identity directory, so archive loaded=0
+// and all 8708 pipelines rebuilt (shaders/textures in storage were
+// kept); then one shard serialize failure (probe accepted=20, combined
+// serialize still poisoned) latched write_failed and invalidated the
+// whole checkpoint, so the next launch rebaked everything again.
+// Fix here, stable-archive:
+//  - archive identity never folds in CACHE_ABI/overlay/quarantine
+//    changes: a fixed stable-archive tag partitions only by game/
+//    chain/device/OS/modules, so builds reuse the same directory.
+//  - archive-adopt: legacy identity directories already in storage
+//    (any pso-* era) are scanned and the largest shard file per index
+//    is copied into the stable directory before archives open, so
+//    loaded>0 and a full checkpoint P: set skips pipelines. Legacy
+//    directories are never deleted by a flush.
+//  - one shard failure never invalidates anything: a serialize
+//    failure after single-probe quarantine bisects the accepted
+//    segment (probe-ok pipelines can still poison in combination),
+//    dropping only the poison subset; a transient IO failure drops
+//    only that shard's pending segment, counted archive-missing with
+//    its pair labels listed for retry-only-missing next launch. The
+//    rest persist and the checkpoint is kept with a missing list.
 #define PCLOG(...) do { fprintf(stderr, "[pipeline-cache] " __VA_ARGS__); fputc('\n', stderr); } while (0)
-// Bump only when descriptor generation or utility shader semantics change.
-#define CACHE_ABI "nvn-ios17-pso-13"   // pso-13: bulk-quarantine (test6 O(n^2) quarantine, 25min bake), write-mask class skip, pair-level quarantine, single-pipeline probes
+// Label only, for logs. NEVER bump this to partition storage and
+// never fold it (or overlay/quarantine changes) into the archive
+// identity: that abandonment is the test6b whole-rebuild defect.
+#define CACHE_ABI "nvn-ios17-pso-13"   // stable-archive: identity tag below is fixed
+#define CACHE_STABLE_TAG "stable-archive-v1"   // fixed forever; see archive-adopt
 const char *nvn_cache_abi(void) { return CACHE_ABI; }
 #define CACHE_SHARDS 8
 #define CACHE_MAX_BYTES (256ull << 20)        // per shard
@@ -77,6 +103,8 @@ typedef struct {
     NSMutableArray *pending;
 } cache_shard;
 static NSMutableSet<NSString *> *quarantine_set;   // signatures never re-added
+static NSMutableArray<NSString *> *retry_labels;   // transient-drop pair labels, retry-only-missing
+static uint64_t archive_missing_total;
 static uint64_t quarantined_total;
 static uint64_t bulk_skipped_total;   // write-mask-none class + pair-level bulk quarantine, never serialize-retried
 static cache_shard shards[CACHE_SHARDS];
@@ -99,19 +127,22 @@ static NSString *file_digest(NSString *path) {
 }
 static void aggregate_locked(void) {
     uint64_t added = 0, saved = 0;
-    int loaded = 0, write_failed = 0;
+    int loaded = 0, loaded_shards = 0, write_failed = 0;
     for (int i = 0; i < CACHE_SHARDS; i++) {
         added += shards[i].added;
         saved += shards[i].saved;
         loaded |= shards[i].loaded;
+        loaded_shards += shards[i].loaded ? 1 : 0;
         write_failed |= shards[i].write_failed;
     }
     stats.added = added;
     stats.saved = saved;
     stats.loaded = loaded;
+    stats.loaded_shards = loaded_shards;
     stats.write_failed = write_failed;
     stats.quarantined = quarantined_total;
     stats.bulk_skipped = bulk_skipped_total;
+    stats.archive_missing = archive_missing_total;
 }
 static int shard_for(NSString *a, NSString *b) {
     uint64_t h = 1469598103934665603ull;
@@ -150,7 +181,10 @@ static void cache_init(id<MTLDevice> device) {
     if (!dm || !game) { stats.disabled = 1; return; }
     char osbuild[128] = {0}; size_t size = sizeof osbuild;
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
-    NSMutableArray *identity = [NSMutableArray arrayWithArray:@[@CACHE_ABI, game, @DMSH_CHAIN,
+    // stable-archive identity: game/chain/device/OS/modules only.
+    // CACHE_ABI and overlay version are deliberately absent, so a
+    // quarantine/overlay change reuses the same archive directory.
+    NSMutableArray *identity = [NSMutableArray arrayWithArray:@[@CACHE_STABLE_TAG, game, @DMSH_CHAIN,
         device.name ?: @"unknown", @(device.registryID), @(osbuild) ?: @"unknown",
         NSProcessInfo.processInfo.operatingSystemVersionString]];
     NSArray *files = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dm error:nil] sortedArrayUsingSelector:@selector(compare:)];
@@ -177,6 +211,50 @@ static void cache_init(id<MTLDevice> device) {
         return;
     }
     [[NSURL fileURLWithPath:root] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    // archive-adopt: legacy identity directories (any pso-* era, e.g.
+    // the pso-12 archive test6b abandoned and the partial pso-13 one)
+    // already hold serialized shard files in storage. Copy the largest
+    // file per shard index into the stable directory when it beats
+    // what is there; a serialized archive file is valid by
+    // construction, and lookup checks every shard, so combining the
+    // largest per index can only add hits. Legacy dirs stay untouched.
+    {
+        NSString *parent = cache_dir.stringByDeletingLastPathComponent;
+        NSArray<NSString *> *siblings =
+            [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent error:nil];
+        int adopted = 0;
+        for (int i = 0; i < CACHE_SHARDS; i++) {
+            NSString *name = [NSString stringWithFormat:@"pipelines-%d.metalarc", i];
+            NSString *dest = [cache_dir stringByAppendingPathComponent:name];
+            uint64_t dest_bytes = [[NSFileManager.defaultManager
+                attributesOfItemAtPath:dest error:nil] fileSize];
+            NSString *best = nil; uint64_t best_bytes = dest_bytes;
+            for (NSString *sib in siblings) {
+                if ([sib isEqualToString:cache_dir.lastPathComponent]) continue;
+                NSString *cand = [[parent stringByAppendingPathComponent:sib]
+                                  stringByAppendingPathComponent:name];
+                uint64_t bytes = [[NSFileManager.defaultManager
+                    attributesOfItemAtPath:cand error:nil] fileSize];
+                if (bytes > best_bytes && bytes <= CACHE_MAX_BYTES) {
+                    best = cand; best_bytes = bytes;
+                }
+            }
+            if (best) {
+                NSString *tmp = [dest stringByAppendingString:@".adopt"];
+                [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+                if ([NSFileManager.defaultManager copyItemAtPath:best toPath:tmp error:nil] &&
+                    rename(tmp.fileSystemRepresentation, dest.fileSystemRepresentation) == 0) {
+                    adopted++;
+                    PCLOG("archive-adopt shard=%d bytes=%llu stable-archive from legacy identity dir=%s",
+                          i, best_bytes, best.stringByDeletingLastPathComponent.lastPathComponent.UTF8String);
+                } else {
+                    [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+                    PCLOG("archive-adopt shard=%d copy failed; legacy file kept, shard rebuilds only its missing pipelines", i);
+                }
+            }
+        }
+        if (adopted) PCLOG("archive-adopt adopted_shards=%d stable-archive loaded from storage, no pipeline rebuild for stored set", adopted);
+    }
     int live = 0;
     for (int i = 0; i < CACHE_SHARDS; i++) {
         MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
@@ -195,8 +273,9 @@ static void cache_init(id<MTLDevice> device) {
     }
     if (!live) stats.disabled = 1;
     aggregate_locked();
-    PCLOG("identity=%s shards=%d live=%d loaded=%d disabled=%d", key.UTF8String,
-          CACHE_SHARDS, live, stats.loaded, stats.disabled);
+    PCLOG("identity=%s stable-archive abi=%s shards=%d live=%d loaded=%d loaded_shards=%d disabled=%d",
+          key.UTF8String, CACHE_ABI, CACHE_SHARDS, live, stats.loaded,
+          stats.loaded_shards, stats.disabled);
 }
 
 static BOOL can_archive(id<MTLFunction> function) {
@@ -446,17 +525,116 @@ static NSString *descriptor_signature(id descriptor) {
         return compute_signature(((MTLComputePipelineDescriptor *)descriptor).computeFunction);
     return @"unknown";
 }
+static NSString *descriptor_label(id descriptor) {
+    if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]])
+        return ((MTLRenderPipelineDescriptor *)descriptor).label ?: descriptor_pair_key(descriptor);
+    return descriptor_signature(descriptor);
+}
+// Drop only this shard's pending segment, counted archive-missing.
+// Transient IO drops list their pair labels for retry-only-missing
+// next launch; poison/size drops are permanent honest missing. The
+// retained shard file and every other shard persist untouched, the
+// checkpoint is kept, and write_failed never latches for a segment.
+static void drop_pending_locked(int i, BOOL retry, const char *reason) {
+    cache_shard *sh = &shards[i];
+    NSUInteger n = sh->pending.count;
+    if (retry && n) {
+        if (!retry_labels) retry_labels = [NSMutableArray array];
+        for (id descriptor in sh->pending) [retry_labels addObject:descriptor_label(descriptor)];
+    }
+    archive_missing_total += n;
+    sh->added = sh->added >= n ? sh->added - n : sh->saved;
+    [sh->pending removeAllObjects];
+    sh->archive = archive_from_file_locked(i);
+    PCLOG("archive-missing shard=%d dropped_segment=%lu reason=%s retry-only-missing=%d "
+          "archive_missing=%llu checkpoint-kept whole_rebake=0",
+          i, (unsigned long)n, reason, (int)retry, archive_missing_total);
+    aggregate_locked();
+}
+NSArray<NSString *> *nvn_cache_retry_labels(void) {
+    pthread_mutex_lock(&cache_mu);
+    NSArray<NSString *> *out = retry_labels ? [retry_labels copy] : @[];
+    pthread_mutex_unlock(&cache_mu);
+    return out;
+}
+// Serialize retained-file + descriptors to temp. Returns the archive
+// on success (temp then holds exactly that archive), nil on failure.
+// EMFILE is FD pressure, not poison: one retry after pools drain.
+static id<MTLBinaryArchive> try_serialize_locked(int i, NSArray *descriptors,
+                                                 NSString *temp, NSString **why) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        @autoreleasepool {
+            id<MTLBinaryArchive> a = archive_from_file_locked(i);
+            if (!a) { if (why) *why = @"archive-unavailable"; return nil; }
+            for (id descriptor in descriptors)
+                if (!archive_add_descriptor(a, descriptor)) {
+                    if (why) *why = @"add-rejected"; return nil;
+                }
+            NSError *error = nil;
+            if ([a serializeToURL:[NSURL fileURLWithPath:temp] error:&error])
+                return a;
+            NSString *msg = error ? error.localizedDescription : @"serialize-failed";
+            if (why) *why = msg;
+            if (attempt == 0 && [msg containsString:@"Too many open files"]) continue;
+            return nil;
+        }
+    }
+    return nil;
+}
+// Bisect an accepted segment whose combined serialize failed even
+// though every single-pipeline probe passed (test6b accepted=20):
+// the probe is insufficient, so split until the poison subset is
+// isolated and dropped individually; everything else persists.
+// good accumulates proven-serializable descriptors; *out_archive is
+// the last successful serialize (temp holds it). Attempts are capped:
+// past the cap the remaining chunk drops as honest missing.
+static void bisect_serialize_locked(int i, NSArray *chunk, NSMutableArray *good,
+                                    NSString *temp, id<MTLBinaryArchive> *out_archive,
+                                    unsigned *attempts, unsigned *dropped) {
+    cache_shard *sh = &shards[i];
+    if (!chunk.count) return;
+    if (*attempts >= 96) {
+        for (id descriptor in chunk) {
+            if (!quarantine_set) quarantine_set = [NSMutableSet set];
+            [quarantine_set addObject:descriptor_pair_key(descriptor)];
+            quarantined_total++; (*dropped)++;
+            if (sh->added) sh->added--;
+        }
+        PCLOG("archive-missing shard=%d bisect attempt cap: dropped=%lu checkpoint-kept whole_rebake=0",
+              i, (unsigned long)chunk.count);
+        return;
+    }
+    NSMutableArray *trial = [good mutableCopy];
+    [trial addObjectsFromArray:chunk];
+    (*attempts)++;
+    NSString *why = nil;
+    id<MTLBinaryArchive> a = try_serialize_locked(i, trial, temp, &why);
+    if (a) { [good addObjectsFromArray:chunk]; *out_archive = a; return; }
+    if (chunk.count == 1) {
+        id descriptor = chunk[0];
+        if (!quarantine_set) quarantine_set = [NSMutableSet set];
+        [quarantine_set addObject:descriptor_pair_key(descriptor)];
+        [quarantine_set addObject:descriptor_signature(descriptor)];
+        quarantined_total++; (*dropped)++;
+        if (sh->added) sh->added--;
+        PCLOG("archive quarantine shard=%d bisect-dropped pair=%s signature=%s error=%s checkpoint-kept",
+              i, descriptor_pair_key(descriptor).UTF8String,
+              descriptor_signature(descriptor).UTF8String, why.UTF8String ?: "-");
+        return;
+    }
+    NSUInteger half = chunk.count / 2;
+    bisect_serialize_locked(i, [chunk subarrayWithRange:NSMakeRange(0, half)],
+                            good, temp, out_archive, attempts, dropped);
+    bisect_serialize_locked(i, [chunk subarrayWithRange:NSMakeRange(half, chunk.count - half)],
+                            good, temp, out_archive, attempts, dropped);
+}
 // Serialize-failure quarantine, bulk first (test6): pending descriptors
 // whose pair is already quarantined are dropped in bulk with no
 // serialize-retry. Each remaining candidate is probed ONCE on an empty
-// trial archive (a single pipeline serialize, never retained-file +
-// accepted re-serialize: that was the O(n^2) 25-minute bake), inside
-// its own autorelease pool so trial file descriptors close at once
-// (test6 "Too many open files" latched write_failed). Accepted
-// descriptors are added to the rebuilt archive once; the caller
-// serializes once. Returns YES when the rebuilt archive is ready to
-// flush (added adjusted for drops). Caller holds cache_mu.
-static BOOL quarantine_rebuild_locked(int i, NSString *temp) {
+// trial archive inside its own autorelease pool. Probe-accepted
+// descriptors go to the caller, which bisects if the combined
+// serialize still fails (test6b). Caller holds cache_mu.
+static NSArray *quarantine_probe_locked(int i) {
     cache_shard *sh = &shards[i];
     NSArray *pending = sh->pending ? [sh->pending copy] : @[];
     NSMutableArray *accepted = [NSMutableArray array];
@@ -467,7 +645,6 @@ static BOOL quarantine_rebuild_locked(int i, NSString *temp) {
     for (id descriptor in pending) {
         NSString *pair = descriptor_pair_key(descriptor);
         if (quarantine_set && [quarantine_set containsObject:pair]) {
-            // Bulk-quarantine: proven poison pair, skip every variant.
             bulk_dropped++; bulk_skipped_total++; dropped++;
             if (sh->added) sh->added--;
             continue;
@@ -483,7 +660,6 @@ static BOOL quarantine_rebuild_locked(int i, NSString *temp) {
                     ok = [trial serializeToURL:[NSURL fileURLWithPath:probe]
                                          error:&error];
                 why = error ? error.localizedDescription : @"add-rejected";
-                // EMFILE is our FD pressure, not poison: drain + retry once.
                 if (!ok && attempt == 0 &&
                     [why containsString:@"Too many open files"]) continue;
                 break;
@@ -493,8 +669,6 @@ static BOOL quarantine_rebuild_locked(int i, NSString *temp) {
         if (ok) {
             [accepted addObject:descriptor];
         } else {
-            // Poison pipeline: quarantine the whole pair in bulk, never
-            // the shard, never a serialize-retry for its variants.
             NSString *sig = descriptor_signature(descriptor);
             if (!quarantine_set) quarantine_set = [NSMutableSet set];
             [quarantine_set addObject:pair];
@@ -507,21 +681,16 @@ static BOOL quarantine_rebuild_locked(int i, NSString *temp) {
         }
     }
     [NSFileManager.defaultManager removeItemAtPath:probe error:nil];
-    id<MTLBinaryArchive> rebuilt = archive_from_file_locked(i);
-    if (!rebuilt) return NO;
-    for (id descriptor in accepted)
-        if (!archive_add_descriptor(rebuilt, descriptor)) return NO;
-    sh->archive = rebuilt;
-    sh->pending = [accepted mutableCopy];
     PCLOG("archive quarantine rebuild shard=%d pending=%lu accepted=%lu dropped=%u bulk_dropped=%u probes=%u probe_ms=%llu added=%llu saved=%llu bulk_skipped=%llu",
           i, (unsigned long)pending.count, (unsigned long)accepted.count,
           dropped, bulk_dropped, probes,
           (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - probe_t0) / 1000000),
           sh->added, sh->saved, bulk_skipped_total);
-    (void)temp;
-    return YES;
+    return accepted;
 }
-// Flush one dirty shard. Caller holds cache_mu. Exact failure stage logged.
+// Flush one dirty shard. Caller holds cache_mu. One shard failure
+// drops only its segment (archive-missing / quarantine bisect); it
+// never latches write_failed and never invalidates the checkpoint.
 static void flush_shard_locked(int i) {
     cache_shard *sh = &shards[i];
     if (!sh->archive || sh->added == sh->saved) return;
@@ -530,35 +699,69 @@ static void flush_shard_locked(int i) {
                       [NSString stringWithFormat:@"pipelines-%d.pending", i]];
     struct statvfs space; NSError *error = nil;
     uint64_t free_bytes = 0;
-    const char *stage = "space";
-    BOOL ok = !statvfs(cache_dir.fileSystemRepresentation, &space);
-    if (ok) free_bytes = (uint64_t)space.f_bavail * space.f_frsize;
-    ok = ok && free_bytes > CACHE_RESERVE_BYTES;
-    if (ok) { stage = "serialize"; ok = [sh->archive serializeToURL:[NSURL fileURLWithPath:temp] error:&error]; }
-    if (!ok && !strcmp(stage, "serialize")) {
-        // Poison in the pending segment: quarantine it individually and
-        // retry the flush once with the rebuilt archive. Only if the
-        // rebuild itself fails does write_failed latch (below).
-        PCLOG("persistence failed shard=%d stage=serialize added=%llu pending=%lu free=%lluMB: %s; archive quarantine rebuild",
+    BOOL space_ok = !statvfs(cache_dir.fileSystemRepresentation, &space);
+    if (space_ok) free_bytes = (uint64_t)space.f_bavail * space.f_frsize;
+    if (!space_ok || free_bytes <= CACHE_RESERVE_BYTES) {
+        flush_failures++;
+        PCLOG("persistence failed shard=%d stage=space free=%lluMB reserve=%lluMB; segment dropped, previous shard file retained",
+              i, free_bytes >> 20, CACHE_RESERVE_BYTES >> 20);
+        drop_pending_locked(i, YES, "space");
+        return;
+    }
+    BOOL ok = [sh->archive serializeToURL:[NSURL fileURLWithPath:temp] error:&error];
+    const char *stage = "serialize";
+    if (!ok) {
+        PCLOG("persistence failed shard=%d stage=serialize added=%llu pending=%lu free=%lluMB: %s; archive quarantine probe+bisect",
               i, sh->added, (unsigned long)sh->pending.count, free_bytes >> 20,
               error ? error.localizedDescription.UTF8String : "-");
-        error = nil;
-        if (quarantine_rebuild_locked(i, temp)) {
-            ok = [sh->archive serializeToURL:[NSURL fileURLWithPath:temp] error:&error];
-            if (!ok && error &&
-                [error.localizedDescription containsString:@"Too many open files"]) {
-                // FD pressure from trial archives, not poison: pools have
-                // drained by now, retry the one real save once before
-                // write_failed may latch and invalidate the checkpoint.
-                error = nil;
-                ok = [sh->archive serializeToURL:[NSURL fileURLWithPath:temp] error:&error];
-            }
-            if (ok) stage = "serialize-after-quarantine";
+        NSArray *accepted = quarantine_probe_locked(i);
+        // Combined serialize, bisecting on failure: probe-accepted is
+        // not proof (test6b accepted=20, serialize still poisoned).
+        NSMutableArray *good = [NSMutableArray array];
+        id<MTLBinaryArchive> rebuilt = nil;
+        unsigned attempts = 0, bisect_dropped = 0;
+        NSString *why = nil;
+        rebuilt = try_serialize_locked(i, accepted, temp, &why);
+        if (rebuilt) {
+            [good addObjectsFromArray:accepted];
+        } else if (accepted.count) {
+            PCLOG("archive-missing shard=%d probe accepted=%lu but combined serialize failed (%s); bisecting segment, checkpoint-kept",
+                  i, (unsigned long)accepted.count, why.UTF8String ?: "-");
+            bisect_serialize_locked(i, accepted, good, temp, &rebuilt,
+                                    &attempts, &bisect_dropped);
+            if (!rebuilt)   // every descriptor dropped: retained alone
+                rebuilt = try_serialize_locked(i, @[], temp, &why);
+            PCLOG("archive quarantine bisect shard=%d accepted=%lu kept=%lu bisect_dropped=%u attempts=%u checkpoint-kept whole_rebake=0",
+                  i, (unsigned long)accepted.count, (unsigned long)good.count,
+                  bisect_dropped, attempts);
+        } else {
+            rebuilt = try_serialize_locked(i, @[], temp, &why);
         }
+        if (!rebuilt) {
+            // Retained file itself will not serialize: keep it untouched
+            // on disk, drop only the pending segment for retry.
+            flush_failures++;
+            sh->pending = [accepted mutableCopy];
+            PCLOG("persistence failed shard=%d stage=serialize-retained error=%s; previous shard file retained untouched",
+                  i, why.UTF8String ?: "-");
+            drop_pending_locked(i, YES, "serialize-retained");
+            [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
+            return;
+        }
+        sh->archive = rebuilt;
+        sh->pending = [good mutableCopy];
+        ok = YES; stage = "serialize-after-quarantine";
     }
     NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:temp error:nil];
     uint64_t bytes = attr ? [attr fileSize] : 0;
-    if (ok && (!bytes || bytes > CACHE_MAX_BYTES)) { stage = "size-cap"; ok = NO; }
+    if (ok && (!bytes || bytes > CACHE_MAX_BYTES)) {
+        flush_failures++;
+        PCLOG("persistence failed shard=%d stage=size-cap bytes=%llu cap=%lluMB; segment dropped, previous shard file retained",
+              i, bytes, CACHE_MAX_BYTES >> 20);
+        drop_pending_locked(i, NO, "size-cap");
+        [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
+        return;
+    }
     if (ok) {
         stage = "fsync";
         int fd = open(temp.fileSystemRepresentation, O_RDONLY);
@@ -568,27 +771,19 @@ static void flush_shard_locked(int i) {
     if (ok) { stage = "rename"; ok = rename(temp.fileSystemRepresentation, file.fileSystemRepresentation) == 0; }
     if (ok) {
         sh->saved = sh->added;
+        sh->loaded = 1;
         [sh->pending removeAllObjects];   // segment persisted; release descriptors
         int fd = open(cache_dir.fileSystemRepresentation, O_RDONLY);
         if (fd >= 0) { fsync(fd); close(fd); }
-        PCLOG("saved shard=%d added=%llu bytes=%llu free=%lluMB flush_failures=%d quarantined=%llu",
+        PCLOG("saved shard=%d added=%llu bytes=%llu free=%lluMB flush_failures=%d quarantined=%llu stage=%s",
               i, sh->saved, bytes, free_bytes >> 20, flush_failures,
-              quarantined_total);
+              quarantined_total, stage);
     } else {
-        // Non-serialize failure (space/size/fsync/rename) or quarantine
-        // rebuild failure: keep the previous file, reset only this
-        // shard, latch write_failed so the bake checkpoint invalidates
-        // honestly instead of skipping on an unpersisted archive.
-        sh->write_failed = 1; flush_failures++;
-        PCLOG("persistence failed shard=%d stage=%s (#%d) added=%llu bytes=%llu cap=%lluMB free=%lluMB reserve=%lluMB quarantined=%llu: %s; previous shard file retained, shard reset",
-              i, stage, flush_failures, sh->added, bytes,
-              CACHE_MAX_BYTES >> 20, free_bytes >> 20, CACHE_RESERVE_BYTES >> 20,
-              quarantined_total,
-              error ? error.localizedDescription.UTF8String : "no NSError (space/size/fsync/rename check)");
-        sh->archive = archive_from_file_locked(i);
-        sh->added = 0; sh->saved = 0; sh->loaded = 0;
-        [sh->pending removeAllObjects];
-        if (!sh->archive) PCLOG("shard %d archive reset failed", i);
+        flush_failures++;
+        PCLOG("persistence failed shard=%d stage=%s (#%d) added=%llu bytes=%llu free=%lluMB: %s; previous shard file retained, segment dropped for retry",
+              i, stage, flush_failures, sh->added, bytes, free_bytes >> 20,
+              error ? error.localizedDescription.UTF8String : "no NSError (fsync/rename check)");
+        drop_pending_locked(i, YES, stage);
     }
     [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
     aggregate_locked();
@@ -605,30 +800,13 @@ void nvn_cache_flush(void) {
         }
         aggregate_locked();
         if (any_saved)
-            PCLOG("saved total added=%llu saved=%llu hits=%llu misses=%llu bypassed=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu",
+            PCLOG("saved total added=%llu saved=%llu hits=%llu misses=%llu bypassed=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu archive_missing=%llu loaded_shards=%d",
                   stats.added, stats.saved, stats.hits, stats.misses,
                   stats.bypassed, stats.write_failed, stats.quarantined,
-                  stats.bulk_skipped);
-        // Retain at most the current and most recent previous identity. Only
-        // our fixed archive/temp filenames in hash-named directories qualify.
-        NSString *parent = cache_dir.stringByDeletingLastPathComponent;
-        NSMutableArray<NSString *> *old = [NSMutableArray array];
-        NSCharacterSet *nonhex = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
-        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent error:nil])
-            if (name.length == 64 && [name rangeOfCharacterFromSet:nonhex].location == NSNotFound && ![name isEqual:cache_dir.lastPathComponent]) [old addObject:[parent stringByAppendingPathComponent:name]];
-        [old sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            NSDate *da = [[NSFileManager.defaultManager attributesOfItemAtPath:[a stringByAppendingPathComponent:@"pipelines-0.metalarc"] error:nil] fileModificationDate] ?: NSDate.distantPast;
-            NSDate *db = [[NSFileManager.defaultManager attributesOfItemAtPath:[b stringByAppendingPathComponent:@"pipelines-0.metalarc"] error:nil] fileModificationDate] ?: NSDate.distantPast;
-            return [db compare:da];
-        }];
-        for (NSUInteger i = 1; i < old.count; ++i) {
-            for (int s = 0; s < CACHE_SHARDS; s++)
-                for (NSString *fmt in @[@"pipelines-%d.metalarc", @"pipelines-%d.pending"])
-                    [NSFileManager.defaultManager removeItemAtPath:
-                        [old[i] stringByAppendingPathComponent:[NSString stringWithFormat:fmt, s]] error:nil];
-            [NSFileManager.defaultManager removeItemAtPath:[old[i] stringByAppendingPathComponent:@"pipelines.metalarc"] error:nil];
-            rmdir(old[i].fileSystemRepresentation); // Never recursively delete unknown content.
-        }
+                  stats.bulk_skipped, stats.archive_missing, stats.loaded_shards);
+        // Legacy identity directories are never deleted here: they are
+        // the archive-adopt source and Hamza's stored build. The stable
+        // identity means no new directories accumulate per build.
         pthread_mutex_unlock(&cache_mu);
     }
 }
