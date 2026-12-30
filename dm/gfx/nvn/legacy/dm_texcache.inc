@@ -150,6 +150,7 @@ typedef struct {
     uint64_t capture_skip_small, capture_skip_partial, capture_skip_format;
     uint64_t capture_write_fail, evict_skipped_capture_dirty;
     uint64_t periodic_enforces, periodic_evict_bytes;
+    uint64_t plateau_trims, plateau_evict_bytes;   // test13 long-play plateau guard
 } dm_texcache_stats;
 static dm_texcache_stats g_tc_stats;
 static pthread_mutex_t g_tc_mu = PTHREAD_MUTEX_INITIALIZER;   // registry + stats
@@ -1051,14 +1052,18 @@ static void dm_texcache_forget(uint64_t serial) {
 // only unregisters alias/serial entries still pointing at the texture;
 // the MTLTexture itself is released through defer_obj_release, which is
 // fence-checked against in-flight submissions.
-static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char *why) {
+static void dm_tc_enforce_age_locked(uint64_t limit, id<MTLTexture> keep, const char *why,
+                                     uint64_t min_age_frames, uint64_t byte_budget) {
     dm_tc_recount_locked();
     uint64_t frame = atomic_load(&g_cur_frame);
+    uint64_t evict0 = g_tc_stats.evict_bytes;
     while (g_tc_stats.resident_bytes > limit) {
+        if (byte_budget && g_tc_stats.evict_bytes - evict0 >= byte_budget) break;
         dm_tc_entry *victim = NULL;
         for (uint32_t i = 0; i < g_tc_nentries; i++) {
             dm_tc_entry *e = &g_tc_entries[i];
             if (!e->resident || e->mt == keep || e->last_frame >= frame) continue;
+            if (min_age_frames && frame - e->last_frame < min_age_frames) continue;  // plateau: only stale LRU
             if (!victim || e->last_frame < victim->last_frame) victim = e;
         }
         if (!victim) break;
@@ -1157,7 +1162,7 @@ static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char
                  (unsigned long long)(limit >> 20),
                  (unsigned long long)g_tc_stats.evictions);
     }
-    if (g_tc_stats.resident_bytes > limit) {
+    if (!min_age_frames && !byte_budget && g_tc_stats.resident_bytes > limit) {
         // Cap could not be reached (every victim GPU-written/RT-tagged/
         // holder/dirty/keep/this-frame). Counted + logged, never silent:
         // resident<=cap is the claim, this line is its exception proof.
@@ -1173,6 +1178,9 @@ static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char
                  (unsigned long long)g_tc_stats.evict_skipped_dirty,
                  (unsigned long long)g_tc_stats.evict_skipped_holder);
     }
+}
+static void dm_tc_enforce_locked(uint64_t limit, id<MTLTexture> keep, const char *why) {
+    dm_tc_enforce_age_locked(limit, keep, why, 0, 0);
 }
 static void dm_texcache_pressure(int percent) {   // 50 avail<150MB, 25 memory warning
     if (!dm_texcache_enabled() || !g_tc_nentries) return;
@@ -1698,6 +1706,33 @@ static void dm_texcache_periodic(void) {
              (unsigned long long)(g_tc_stats.resident_bytes >> 20),
              (unsigned long long)(dm_texcache_cap() >> 20),
              (unsigned long long)g_tc_stats.evictions);
+    }
+    // Test13 long-play plateau guard (Hamza: RAM grows area by area,
+    // 687MB frame300 -> 930MB frame15600, texcache pinned at cap).
+    // Sitting at cap means every new area holds the full 384MB forever;
+    // trim stale LRU (untouched >1800 frames ~30s) toward 75% of cap,
+    // at most 32MB per 300-frame stat so no stat stalls, only proven
+    // cache-backed textures through the same evict guards (GPU-written/
+    // RT/dirty/holder still skip). Reload is from disk cache, quality
+    // unchanged. DM_PEAK_PLATEAU=0 disables this trim only.
+    static int plateau_on = -1;
+    if (plateau_on < 0) { const char *e = getenv("DM_PEAK_PLATEAU"); plateau_on = !(e && !strcmp(e, "0")); }
+    uint64_t target = dm_texcache_cap() * 3 / 4;
+    if (plateau_on && target && g_tc_stats.resident_bytes > target) {
+        uint64_t pbefore = g_tc_stats.resident_bytes;
+        dm_tc_enforce_age_locked(target, nil, "plateau", 1800, 32ull << 20);
+        if (g_tc_stats.resident_bytes < pbefore) {
+            g_tc_stats.plateau_trims++;
+            g_tc_stats.plateau_evict_bytes += pbefore - g_tc_stats.resident_bytes;
+            MLOG("[peak-plateau] trim resident %lluMB -> %lluMB target=%lluMB cap=%lluMB plateau_trims=%llu plateau_evict=%lluMB evictions=%llu",
+                 (unsigned long long)(pbefore >> 20),
+                 (unsigned long long)(g_tc_stats.resident_bytes >> 20),
+                 (unsigned long long)(target >> 20),
+                 (unsigned long long)(dm_texcache_cap() >> 20),
+                 (unsigned long long)g_tc_stats.plateau_trims,
+                 (unsigned long long)(g_tc_stats.plateau_evict_bytes >> 20),
+                 (unsigned long long)g_tc_stats.evictions);
+        }
     }
     pthread_mutex_unlock(&g_tc_mu);
 }

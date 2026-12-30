@@ -167,6 +167,33 @@ static uint64_t pk_footprint_mb(void) {
 // shader cache and CPU decode cache have no safe purge owner here
 // (programs hold shader pointers; decode cache is upload-owner
 // serialized), so they are logged, never cleared blind.
+// Ghost purge keep-newest-1, shared by pressure purge and the test13
+// plateau guard. Same obj_drop + g_smu discipline as tex_put ring eviction.
+static unsigned dm_peak_ghost_purge(uint64_t *bytes_out, unsigned *n0, unsigned *n1) {
+    unsigned purged = 0; uint64_t bytes = 0;
+    pthread_mutex_lock(&g_smu);
+    if (n0) *n0 = g_ghost.n;
+    for (unsigned i = 0; i + 1 < NGHOST; i++) {
+        unsigned idx = (g_ghost_next + i) % NGHOST;
+        uint64_t serial = g_ghost_ring[idx];
+        if (!serial) continue;
+        id ev = hm_get_id(&g_ghost, &serial);
+        if (ev) {
+            id<MTLTexture> gt = [ev isKindOfClass:[NvPkg class]]
+                ? ((NvPkg *)ev)->tex : (id<MTLTexture>)ev;
+            if (gt && [gt conformsToProtocol:@protocol(MTLTexture)])
+                bytes += gt.allocatedSize;
+            obj_drop(ev);
+        }
+        hm_del_id(&g_ghost, &serial);
+        g_ghost_ring[idx] = 0; purged++;
+    }
+    if (purged) g_ser_gen++;
+    if (n1) *n1 = g_ghost.n;
+    pthread_mutex_unlock(&g_smu);
+    if (bytes_out) *bytes_out = bytes;
+    return purged;
+}
 static uint64_t pk_last_purge_ns;
 static void dm_peak_pressure_purge(const char *reason, int force) {
     uint64_t now = bp_now();
@@ -177,28 +204,9 @@ static void dm_peak_pressure_purge(const char *reason, int force) {
     pthread_mutex_lock(&g_deferred_mu);
     unsigned long def0 = (unsigned long)(g_deferred ? g_deferred.count : 0);
     pthread_mutex_unlock(&g_deferred_mu);
-    unsigned purged = 0; unsigned ghost0 = 0, ghost1 = 0;
+    unsigned ghost0 = 0, ghost1 = 0;
     uint64_t ghost_purged_bytes = 0;
-    pthread_mutex_lock(&g_smu);
-    ghost0 = g_ghost.n;
-    for (unsigned i = 0; i + 1 < NGHOST; i++) {   // oldest first, keep newest 1
-        unsigned idx = (g_ghost_next + i) % NGHOST;
-        uint64_t serial = g_ghost_ring[idx];
-        if (!serial) continue;
-        id ev = hm_get_id(&g_ghost, &serial);
-        if (ev) {
-            id<MTLTexture> gt = [ev isKindOfClass:[NvPkg class]]
-                ? ((NvPkg *)ev)->tex : (id<MTLTexture>)ev;
-            if (gt && [gt conformsToProtocol:@protocol(MTLTexture)])
-                ghost_purged_bytes += gt.allocatedSize;
-            obj_drop(ev);
-        }
-        hm_del_id(&g_ghost, &serial);
-        g_ghost_ring[idx] = 0; purged++;
-    }
-    if (purged) g_ser_gen++;
-    ghost1 = g_ghost.n;
-    pthread_mutex_unlock(&g_smu);
+    unsigned purged = dm_peak_ghost_purge(&ghost_purged_bytes, &ghost0, &ghost1);
     defer_drain();
     // Real reclaimable bytes (audit §9): evict cache-proven resident
     // textures to 50% of cap on low avail, 25% on memory warning; drop
@@ -378,6 +386,31 @@ static void dm_peak_log_stat(unsigned long long frame, unsigned long long rss_mb
          (unsigned long long)pk_cond_unknown,
          (unsigned long long)pk_prim_fails);
     dm_texcache_periodic();      // cap enforcement between creations (audit §1 hole)
+    // Test13 plateau guard, ghost side: every 10th stat (~3000 frames)
+    // drop dead-serial ghosts (keep newest 1), re-upload spares and idle
+    // staging before they accumulate area by area. Same helpers as the
+    // pressure purge, no texcache-to-50% here (that is pressure-only).
+    // Guest file pages need no advice: already out of footprint, kernel
+    // evicts clean pages; MADV_DONTNEED would zero live guest memory.
+    {
+        static unsigned pk_stat_n;
+        static int plateau_on = -1;
+        if (plateau_on < 0) { const char *e = getenv("DM_PEAK_PLATEAU"); plateau_on = !(e && !strcmp(e, "0")); }
+        if (plateau_on && (++pk_stat_n % 10) == 0) {
+            uint64_t gb = 0; unsigned g0 = 0, g1 = 0;
+            unsigned purged = dm_peak_ghost_purge(&gb, &g0, &g1);
+            defer_drain();
+            uint64_t spare_b = dm_texcache_spare_trim();
+            uint64_t staging_b = dm_texcache_staging_trim();
+            if (purged || spare_b || staging_b)
+                MLOG("[peak-plateau] ghost %u->%u purged=%u ghost_bytes=%lluMB spare_trim=%lluMB staging_trim=%lluMB footprint=%lluMB avail=%lluMB",
+                     g0, g1, purged, (unsigned long long)(gb >> 20),
+                     (unsigned long long)(spare_b >> 20),
+                     (unsigned long long)(staging_b >> 20),
+                     (unsigned long long)pk_footprint_mb(),
+                     (unsigned long long)pk_avail_mb());
+        }
+    }
     dm_peak_watch_stat(frame);   // [peak-watch] named GPU slices + texcache counters (observe only)
     pk_prev_hit = cs.hits; pk_prev_miss = cs.misses; pk_prev_added = cs.added;
     pk_prev_samples = samples; pk_prev_presses = presses; pk_prev_drags = drags;

@@ -1187,7 +1187,7 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  "size_not_candidate=%llu hash_no_match=%llu wh_mismatch=%llu padded_source=%llu gpu_written=%llu rt_tagged=%llu cache_missing=%llu disabled=%llu "
                  "flag_image=%llu flag_compressible=%llu flag_linear=%llu flag_linear_rt=%llu flag_sparse=%llu flag_display=%llu flag_video=%llu compressible_relaxed=%llu "
                  "reasons_sum=%llu attempts_sum_ok=%d resident=%lluMB/%llu cap=%lluMB coverage_pct=%llu "
-                 "evictions=%llu evict_skipped gpu_written=%llu rt=%llu dirty=%llu holder=%llu enforce_over_cap=%llu periodic_enforces=%llu periodic_evict=%lluMB "
+                 "evictions=%llu evict_skipped gpu_written=%llu rt=%llu dirty=%llu holder=%llu enforce_over_cap=%llu periodic_enforces=%llu periodic_evict=%lluMB plateau_trims=%llu plateau_evict=%lluMB "
                  "reloads=%llu reload_max=%llums stall8=%llu spare_trim=%lluMB staging_trim=%lluMB "
                  "capture_attempts=%llu capture_registered=%llu capture_manifest_hit=%llu capture_file_hit=%llu capture_written=%llu capture_written_mb=%llu "
                  "capture_skip_small=%llu capture_skip_partial=%llu capture_skip_format=%llu capture_write_fail=%llu evict_skip_capture_dirty=%llu",
@@ -1227,6 +1227,8 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  (unsigned long long)tc.enforce_over_cap,
                  (unsigned long long)tc.periodic_enforces,
                  (unsigned long long)(tc.periodic_evict_bytes >> 20),
+                 (unsigned long long)tc.plateau_trims,
+                 (unsigned long long)(tc.plateau_evict_bytes >> 20),
                  (unsigned long long)tc.reloads, (unsigned long long)tc.reload_max_ms,
                  (unsigned long long)tc.reload_stall8,
                  (unsigned long long)(tc.spare_trim_bytes >> 20),
