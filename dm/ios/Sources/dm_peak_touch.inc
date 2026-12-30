@@ -137,7 +137,7 @@ static int pk_menu_gen;
                 if ([f[0] isEqualToString:pk_name[i]]) { pk_off[i][0] = dx; pk_off[i][1] = dy; }
         }
     }
-    LOG("[peak-touch] layout loaded scale=%.2f opacity=%.2f peak-touch-edit peak-touch-v2", pk_scale, pk_opacity);
+    LOG("[peak-touch] layout loaded scale=%.2f opacity=%.2f peak-touch-edit peak-touch-v2 b1-layout", pk_scale, pk_opacity);
 }
 - (void)pkSaveLayout {
     NSMutableString *b = [NSMutableString stringWithFormat:
@@ -160,22 +160,27 @@ static int pk_menu_gen;
 }
 // Geometry in points. u matches the stock pad's unit (430 pt tall = 1).
 - (CGPoint)pkDefaultCenter:(int)i {
-    CGRect s = self.corner; CGFloat u = self.u;
-    CGFloat L = CGRectGetMinX(s), R = CGRectGetMaxX(s);
-    CGFloat T = CGRectGetMinY(self.safe), B = CGRectGetMaxY(s);
+    // Blasphemous 1 iOS layout (official screenshot + IPA touch names
+    // Joystick flotant/TouchRemap inspected privately): fractions of
+    // the corner rect. Sword=ATK, arrow=JUMP, +=HEAL, hands=L,
+    // shield=ZL, swirl=R, dash=ZR, map=-, bag=OK (pad actions for
+    // L/R/ZL/ZR/- still unproven, labels keep pad names).
+    CGRect s = self.corner;
+    CGFloat W = s.size.width, H = s.size.height;
+    CGFloat L = CGRectGetMinX(s), T = CGRectGetMinY(s);
     switch (i) {
-        case PK_JUMP:  return CGPointMake(R - 78 * u, B - 66 * u);
-        case PK_ATK:   return CGPointMake(R - 168 * u, B - 84 * u);
-        case PK_HEAL:  return CGPointMake(R - 92 * u, B - 168 * u);
-        case PK_USE:   return CGPointMake(R - 248 * u, B - 92 * u);
-        case PK_OK:    return CGPointMake(R - 196 * u, B - 176 * u);
-        case PK_ZR:    return CGPointMake(R - 52 * u, B - 252 * u);
-        case PK_R:     return CGPointMake(R - 140 * u, B - 252 * u);
-        case PK_ZL:    return CGPointMake(L + 64 * u, B - 238 * u);
-        case PK_L:     return CGPointMake(L + 64 * u, B - 158 * u);
-        case PK_MENU:  return CGPointMake(R - 54 * u, T + 40 * u);
-        case PK_MINUS: return CGPointMake(R - 122 * u, T + 40 * u);
-        default:       return CGPointMake(L + 54 * u, T + 40 * u);
+        case PK_JUMP:  return CGPointMake(L + W * 0.845, T + H * 0.790);
+        case PK_ATK:   return CGPointMake(L + W * 0.870, T + H * 0.555);
+        case PK_HEAL:  return CGPointMake(L + W * 0.958, T + H * 0.290);
+        case PK_USE:   return CGPointMake(L + W * 0.790, T + H * 0.420);
+        case PK_OK:    return CGPointMake(L + W * 0.775, T + H * 0.095);
+        case PK_ZR:    return CGPointMake(L + W * 0.945, T + H * 0.885);
+        case PK_R:     return CGPointMake(L + W * 0.958, T + H * 0.665);
+        case PK_ZL:    return CGPointMake(L + W * 0.958, T + H * 0.435);
+        case PK_L:     return CGPointMake(L + W * 0.895, T + H * 0.325);
+        case PK_MENU:  return CGPointMake(L + W * 0.958, T + H * 0.095);
+        case PK_MINUS: return CGPointMake(L + W * 0.705, T + H * 0.095);
+        default:       return CGPointMake(L + W * 0.5, T + H * 0.5);
     }
 }
 - (CGPoint)pkCenter:(int)i {
@@ -188,29 +193,34 @@ static int pk_menu_gen;
     [self pkLoadLayout];
     CGFloat u = self.u * pk_scale * (pk_btn_scale[i] ? pk_btn_scale[i] : 1);
     switch (i) {
-        case PK_JUMP: return 40 * u;
-        case PK_ATK: return 36 * u;
-        case PK_HEAL: case PK_USE: case PK_OK: return 30 * u;
-        case PK_MENU: return 25 * u;
-        default: return 22 * u;   // minus / L / R / ZL / ZR
+        case PK_JUMP: return 42 * u;
+        case PK_ATK: return 30 * u;
+        case PK_R: case PK_ZR: return 29 * u;
+        case PK_L: return 23 * u;
+        case PK_ZL: return 21 * u;
+        case PK_HEAL: return 20 * u;
+        case PK_USE: return 20 * u;
+        case PK_MENU: return 18 * u;
+        case PK_OK: case PK_MINUS: return 15 * u;
+        default: return 20 * u;
     }
 }
 - (CGPoint)pkDpadCenter {
     [self pkLoadLayout];
     CGRect s = self.corner; CGFloat u = self.u;
-    return [self pkClamp:CGPointMake(CGRectGetMinX(s) + (158 + pk_dpad_off[0]) * u,
-                                     CGRectGetMaxY(s) + (-222 + pk_dpad_off[1]) * u)
+    return [self pkClamp:CGPointMake(CGRectGetMinX(s) + s.size.width * 0.165 + pk_dpad_off[0] * u,
+                                     CGRectGetMinY(s) + s.size.height * 0.360 + pk_dpad_off[1] * u)
                   radius:[self pkDpadR]];
 }
-- (CGFloat)pkDpadR { [self pkLoadLayout]; return 36 * self.u * pk_scale * pk_dpad_scale; }
+- (CGFloat)pkDpadR { [self pkLoadLayout]; return 30 * self.u * pk_scale * pk_dpad_scale; }
 - (CGPoint)pkStickHome {
     [self pkLoadLayout];
     CGRect s = self.corner; CGFloat u = self.u;
-    return [self pkClamp:CGPointMake(CGRectGetMinX(s) + (96 + pk_stick_off[0]) * u,
-                                     CGRectGetMaxY(s) + (-78 + pk_stick_off[1]) * u)
+    return [self pkClamp:CGPointMake(CGRectGetMinX(s) + s.size.width * 0.090 + pk_stick_off[0] * u,
+                                     CGRectGetMinY(s) + s.size.height * 0.680 + pk_stick_off[1] * u)
                   radius:[self pkStickR]];
 }
-- (CGFloat)pkStickR { [self pkLoadLayout]; return 54 * self.u * pk_scale * pk_stick_scale; }
+- (CGFloat)pkStickR { [self pkLoadLayout]; return 58 * self.u * pk_scale * pk_stick_scale; }
 static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL);
 }
@@ -322,17 +332,18 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     for (int i = 0; i < PK_N; i++) {
         BOOL on = pk_editing || ((pk_btn_bits >> pk_bit[i]) & 1);
-        pk_key[i].fillColor = (on ? k_on : k_idle).CGColor;
-        pk_lab[i].foregroundColor = (on ? k_textOn : k_text).CGColor;
+        pk_key[i].fillColor = [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:on ? 0.38 : 0.10].CGColor;
+        pk_lab[i].foregroundColor = [UIColor colorWithRed:0.92 green:0.70 blue:0.45 alpha:1].CGColor;
         pk_key[i].opacity = pk_lab[i].opacity = pk_opacity;
         BOOL sel = pk_editing && pk_sel == i;
-        pk_key[i].strokeColor = sel ? [UIColor whiteColor].CGColor : NULL;
-        pk_key[i].lineWidth = sel ? 3 : 0;
+        pk_key[i].strokeColor = sel ? [UIColor whiteColor].CGColor
+            : [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:0.9].CGColor;
+        pk_key[i].lineWidth = sel ? 3 : 1.5;
     }
     static const int db[4] = {B_UP, B_RIGHT, B_DOWN, B_LEFT};
     for (int i = 0; i < 4; i++) {
         BOOL on = (pk_dpad_bits >> db[i]) & 1;
-        pk_dpad[i].fillColor = (on ? k_on : k_idle).CGColor;
+        pk_dpad[i].fillColor = [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:on ? 0.38 : 0.10].CGColor;
         pk_dpad[i].opacity = pk_opacity;
         BOOL sel = pk_editing && pk_sel == PK_N;
         pk_dpad[i].strokeColor = sel ? [UIColor whiteColor].CGColor : NULL;
@@ -346,11 +357,11 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         if (d > R) { o.x *= R / d; o.y *= R / d; }
     }
     pk_knob.position = CGPointMake(home.x + o.x, home.y + o.y);
-    pk_knob.fillColor = (pk_stick_active ? k_on : k_idle).CGColor;
-    pk_ring.opacity = pk_knob.opacity = pk_opacity;
     BOOL ssel = pk_editing && pk_sel == PK_N + 1;
-    pk_ring.strokeColor = ssel ? [UIColor whiteColor].CGColor : NULL;
-    pk_ring.lineWidth = ssel ? 3 : 0;
+    pk_knob.fillColor = [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:pk_stick_active ? 0.38 : 0.16].CGColor;
+    pk_ring.strokeColor = ssel ? [UIColor whiteColor].CGColor : [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:0.55].CGColor;
+    pk_ring.lineWidth = ssel ? 3 : 1.5;
+    pk_ring.opacity = pk_knob.opacity = pk_opacity;
     pk_ring.hidden = pk_knob.hidden = NO;
     [CATransaction commit];
 }
