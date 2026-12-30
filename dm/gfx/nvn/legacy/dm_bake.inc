@@ -47,6 +47,10 @@
 //
 #include <sys/sysctl.h>
 #include <malloc/malloc.h>
+// test10 watcher only: 1 when guest memory is file-backed (DM_GUEST_FILE,
+// classic hle_svc.c via dm_guest_file.inc). Weak so a build without it
+// still links and reports guest_file=0.
+__attribute__((weak)) int dm_guest_file_active(void);
 // Resume: Documents/dm_bake_checkpoint.tsv (beside DM_SAVE, never inside
 // the save) records each finished item under an identity hash of the
 // shader map + pair list + chain + device + OS build. A kill mid-bake
@@ -1135,7 +1139,7 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  "tex cache=%llu packaged=%llu spare=%llu ghost=%llu rt_tagged=%llu depth=%llu other=%llu swap1080p=%llu msaa=%llu "
                  "fmt rgba8=%llu bgra8=%llu rgba16f=%llu depth=%llu other=%llu "
                  "buf root=%llu pool_resident=%llu staging=%llu arenas=%llu c1_banks=%llu buf_other=%lld pool_nonresident=%llu dead_pools=%llu "
-                 "drawables_est=%lluMB/%u root_other=%llu deferred=%llu/%lluMB",
+                 "drawables_est=%lluMB/%u root_other=%llu deferred=%llu/%lluMB guest_file=%d",
                  (unsigned long long)ram_seq, frame,
                  (unsigned long long)(fp >> 20), (unsigned long long)(peak_fp >> 20),
                  avail_mb, (unsigned long long)min_avail,
@@ -1157,7 +1161,8 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  (unsigned long long)(pool_nonres >> 20), (unsigned long long)(dead_pool >> 20),
                  (unsigned long long)(drawable_est >> 20), drawable_n,
                  (unsigned long long)(root_other >> 20),
-                 (unsigned long long)deferred_n, (unsigned long long)(deferred_bytes >> 20));
+                 (unsigned long long)deferred_n, (unsigned long long)(deferred_bytes >> 20),
+                 dm_guest_file_active ? dm_guest_file_active() : 0);
             MLOG("[peak-ram] seq=%llu footprint_named=%lluMB unnamed_footprint=%lldMB "
                  "unnamed_explained=guest-unity-heap+guest-pools+fmod+bundle-decompress+code+stacks+gpu-driver "
                  "malloc_in_use=%lluMB malloc_allocated=%lluMB vm_proxy anon_rw=%lluMB file=%lluMB code_exec=%lluMB other=%lluMB "

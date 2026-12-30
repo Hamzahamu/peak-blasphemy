@@ -171,7 +171,7 @@ jobs:
       - name: build slim IPA (iPhone 11 defaults)
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          printf 'DM_PRESENT_HZ=60\nDM_OPMODE=0\nDM_LAUNCHER=0\nDM_PEAK_TOUCH=1\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_TEXCACHE=1\nDM_TEXCACHE_CAP_MB=384\nDM_SHOW_FPS=1\n' >> "$RUNNER_TEMP/inputs/env.txt"
+          printf 'DM_PRESENT_HZ=60\nDM_OPMODE=0\nDM_LAUNCHER=0\nDM_PEAK_TOUCH=1\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_TEXCACHE=1\nDM_TEXCACHE_CAP_MB=384\nDM_GUEST_FILE=1\nDM_GUEST_FILE_CHUNK=256M\nDM_SHOW_FPS=1\n' >> "$RUNNER_TEMP/inputs/env.txt"
           cat "$RUNNER_TEMP/inputs/env.txt"
           cd "$ENGINE/dm/ios"
           GAME="$GAME" W="$RUNNER_TEMP/work" \
@@ -234,6 +234,9 @@ jobs:
                     b'checkpoint-kept', b'retry-only-missing', b'archive-missing',
                     b'loaded_shards=', b'whole_rebake=0',
                     b'capture_registered=', b'DM_TEXCACHE_CAPTURE',
+                    b'DM_GUEST_FILE', b'DM_GUEST_FILE_CHUNK', b'DM_GUEST_FILE_DIR',
+                    b'guest memory: in files', b'guest_file=', b'guest_file=1',
+                    b'guest memory: anonymous', b'F_PUNCHHOLE',
                     b'[texcache] capture registered', b'capture_manifest_hit=',
                     b'storage-check-after-archive-load', b'building-skipped-storage-complete',
                     b'checkpoint-never-truncated',

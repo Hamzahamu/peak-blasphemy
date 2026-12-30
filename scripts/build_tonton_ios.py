@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 29  # v29: test9 copy-source capture texcache (hash-proven eviction), v28 storage-complete skip kept
+OVERLAY_VERSION = 30  # v30: test10 file-backed guest memory (DM_GUEST_FILE backport), v29 capture + v28 storage-complete skip kept
 
 
 def say(message):
@@ -226,6 +226,49 @@ def classic_engine(cache):
                     ('dm/gfx/nvn/legacy/dm_peak_log.inc', 'dm/gfx/nvn/dm_peak_log.inc')):
                 shutil.copyfile(REPO / src_rel, engine / dst_rel)
                 additions.append(engine / dst_rel)
+            # ---- peak blasphemy test10: file-backed guest memory, ONE
+            # lever. Test9 capture worked (432 registered, root_tex
+            # 476 -> 303 MB) and the game still died at footprint
+            # 2,330 MB / avail 17 MB frame 9,300: pool backing 914 MB +
+            # unnamed non-Metal 1,031 MB, mostly touched guest pages.
+            # dm_guest_file.inc (backport of the newer tree's
+            # DM_GUEST_FILE) maps sparse unlinked files MAP_SHARED over
+            # the same reservation at the same addresses, moving guest
+            # pages out of phys_footprint; kernel writes back/evicts
+            # instead of jetsam. No quality cut. DM_GUEST_FILE=0 (or any
+            # setup failure, incl. under 1 GB free) = anonymous exactly.
+            shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/dm_guest_file.inc',
+                            engine / 'dm/host/dm_guest_file.inc')
+            additions.append(engine / 'dm/host/dm_guest_file.inc')
+            svc = 'dm/host/hle_svc.c'
+            replace(svc,
+                    'static void *alias_windows_thread(void *arg);\n'
+                    'static void *regions_thread(void *arg);\n'
+                    'static void mem_init_once(void) {',
+                    '#include "dm_guest_file.inc"   // test10 DM_GUEST_FILE backport; needs g_as/g_reserve/g_heap above\n'
+                    'static void *alias_windows_thread(void *arg);\n'
+                    'static void *regions_thread(void *arg);\n'
+                    'static void mem_init_once(void) {')
+            replace(svc,
+                    '            (unsigned long long)(RESERVE - DM_GAME_MEM_ALIAS), error, strerror(error));\n'
+                    '    }\n',
+                    '            (unsigned long long)(RESERVE - DM_GAME_MEM_ALIAS), error, strerror(error));\n'
+                    '    }\n'
+                    '    dm_guest_file_init();   // test10: re-map the reservation over sparse files when DM_GUEST_FILE=1, else anonymous untouched\n')
+            replace(svc,
+                    'static int guest_release(uintptr_t lo, uintptr_t hi) {\n'
+                    '    if (mmap((void *)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED) return 1;',
+                    'static int guest_release(uintptr_t lo, uintptr_t hi) {\n'
+                    '    if (g_gf_n) return dm_guest_file_release(lo, hi);   // test10: PROT_NONE + punch, backing stays file-backed\n'
+                    '    if (mmap((void *)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED) return 1;')
+            replace(svc,
+                    '        g_heap_cur = size;\n',
+                    '        dm_guest_file_heap_grow(size);   // test10: grow-back over the files reads 0 (wired pages keep bytes through a punch)\n'
+                    '        g_heap_cur = size;\n')
+            replace('dm/ios/Sources/main.m',
+                    '    setenv("DM_TEMP", [doc stringByAppendingPathComponent:@"temp"].fileSystemRepresentation, 0);\n',
+                    '    setenv("DM_TEMP", [doc stringByAppendingPathComponent:@"temp"].fileSystemRepresentation, 0);\n'
+                    '    setenv("DM_GUEST_FILE_DIR", NSTemporaryDirectory().fileSystemRepresentation, 0);   // test10 DM_GUEST_FILE keeps the guest memory files there\n')
             pad = 'dm/ios/Sources/DmGamepad.m'
             # Xcode 26 SDK (weak macos-15) lacks the iOS 27 deviceMotionBody
             # property: set it by KVC under the same @available guard.
