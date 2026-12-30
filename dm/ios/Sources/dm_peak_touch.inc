@@ -30,6 +30,9 @@ __attribute__((weak)) extern void dm_peak_crumb(const char *, ...);
 
 static CAShapeLayer *pk_key[PK_N], *pk_lab_bg;
 static CAShapeLayer *pk_icon[PK_N];
+static CALayer *pk_img[PK_N], *pk_stick_base_img, *pk_stick_knob_img;
+static NSString *const pk_img_name[PK_N] = { @"attack", @"jump", @"flask", @"interact",
+    @"inventory", nil, @"map", @"prayer", @"range", @"parry", @"dash" };
 static CATextLayer *pk_lab[PK_N];
 static CAShapeLayer *pk_ring, *pk_knob, *pk_dpad[4], *pk_dpad_icon[4];
 static BOOL pk_layers_ready;
@@ -98,6 +101,35 @@ static int pk_menu_gen;
         if (i != PK_MENU) pk_lab[i].hidden = YES;  // B1 icons, no names
     }
     for (int i = 0; i < 4; i++) { pk_dpad[i] = shape(_controls); pk_dpad_icon[i] = shape(_controls); }
+    // Literal B1 touch sprites, private inputs only (dm/touch-icons/ in
+    // the app bundle, never in this public repo). No drawn substitute:
+    // a missing file leaves the ring only and logs once.
+    NSString *iconDir = [[NSBundle mainBundle].resourcePath
+        stringByAppendingPathComponent:@"dm/touch-icons"];
+    for (int i = 0; i < PK_N; i++) {
+        pk_img[i] = [CALayer layer];
+        pk_img[i].contentsGravity = kCAGravityResizeAspect;
+        if (pk_img_name[i]) {
+            NSString *f = [iconDir stringByAppendingPathComponent:
+                [pk_img_name[i] stringByAppendingString:@".png"]];
+            UIImage *im = [UIImage imageWithContentsOfFile:f];
+            if (im) pk_img[i].contents = (id)im.CGImage;
+            else LOG("[peak-touch] b1-literal icon missing %s", f.UTF8String);
+        }
+        [_controls addSublayer:pk_img[i]];
+    }
+    pk_stick_base_img = [CALayer layer]; pk_stick_knob_img = [CALayer layer];
+    for (int k = 0; k < 2; k++) {
+        CALayer *l = k ? pk_stick_knob_img : pk_stick_base_img;
+        l.contentsGravity = kCAGravityResizeAspect;
+        NSString *f = [iconDir stringByAppendingPathComponent:
+            k ? @"stick_knob.png" : @"stick_base.png"];
+        UIImage *im = [UIImage imageWithContentsOfFile:f];
+        if (im) l.contents = (id)im.CGImage;
+        else LOG("[peak-touch] b1-literal icon missing %s", f.UTF8String);
+        [_controls addSublayer:l];
+    }
+    LOG("[peak-touch] b1-literal icons loaded from private bundle");
     pk_panel = shape(_controls); pk_done_bg = shape(_controls); pk_reset_bg = shape(_controls);
     pk_slider_track = shape(_controls); pk_slider_knob = shape(_controls);
     pk_light_track = shape(_controls); pk_light_knob = shape(_controls);
@@ -142,7 +174,7 @@ static int pk_menu_gen;
                 if ([f[0] isEqualToString:pk_name[i]]) { pk_off[i][0] = dx; pk_off[i][1] = dy; }
         }
     }
-    LOG("[peak-touch] layout loaded scale=%.2f opacity=%.2f peak-touch-edit peak-touch-v2 b1-layout b1-icons", pk_scale, pk_opacity);
+    LOG("[peak-touch] layout loaded scale=%.2f opacity=%.2f peak-touch-edit peak-touch-v2 b1-literal", pk_scale, pk_opacity);
 }
 - (void)pkSaveLayout {
     NSMutableString *b = [NSMutableString stringWithFormat:
@@ -165,26 +197,29 @@ static int pk_menu_gen;
 }
 // Geometry in points. u matches the stock pad's unit (430 pt tall = 1).
 - (CGPoint)pkDefaultCenter:(int)i {
-    // Blasphemous 1 iOS layout (official screenshot + IPA touch names
-    // Joystick flotant/TouchRemap inspected privately): fractions of
-    // the corner rect. Sword=ATK, arrow=JUMP, +=HEAL, hands=L,
-    // shield=ZL, swirl=R, dash=ZR, map=-, bag=OK (pad actions for
-    // L/R/ZL/ZR/- still unproven, labels keep pad names).
+    // Literal B1 geometry extracted from its Unity bundle (level1
+    // RectTransforms, 1920x1080 canvas, anchor right/middle):
+    // Attack(-339,-65,171) Jump(-432,-306,221) Flask(-116,232,109)
+    // Interact(-582,34,141) Prayer(-288,185,123) Parry(-104,64,123)
+    // Range(-101,-180,171) Dash(-153,-414,171); Map/Inventory docked
+    // top centre+400/-70 size30, Inventory +60. Centres below are
+    // those exact values as fractions. MENU has no B1 equivalent:
+    // tiny top-right. Pad actions L/R/ZL/ZR/- still unproven.
     CGRect s = self.corner;
     CGFloat W = s.size.width, H = s.size.height;
     CGFloat L = CGRectGetMinX(s), T = CGRectGetMinY(s);
     switch (i) {
-        case PK_JUMP:  return CGPointMake(L + W * 0.845, T + H * 0.790);
-        case PK_ATK:   return CGPointMake(L + W * 0.870, T + H * 0.555);
-        case PK_HEAL:  return CGPointMake(L + W * 0.958, T + H * 0.290);
-        case PK_USE:   return CGPointMake(L + W * 0.790, T + H * 0.420);
-        case PK_OK:    return CGPointMake(L + W * 0.775, T + H * 0.095);
-        case PK_ZR:    return CGPointMake(L + W * 0.945, T + H * 0.885);
-        case PK_R:     return CGPointMake(L + W * 0.958, T + H * 0.665);
-        case PK_ZL:    return CGPointMake(L + W * 0.958, T + H * 0.435);
-        case PK_L:     return CGPointMake(L + W * 0.895, T + H * 0.325);
-        case PK_MENU:  return CGPointMake(L + W * 0.958, T + H * 0.095);
-        case PK_MINUS: return CGPointMake(L + W * 0.705, T + H * 0.095);
+        case PK_ATK:   return CGPointMake(L + W * (1581.0/1920), T + H * (605.0/1080));
+        case PK_JUMP:  return CGPointMake(L + W * (1488.0/1920), T + H * (846.0/1080));
+        case PK_HEAL:  return CGPointMake(L + W * (1804.0/1920), T + H * (308.0/1080));
+        case PK_USE:   return CGPointMake(L + W * (1338.0/1920), T + H * (506.0/1080));
+        case PK_OK:    return CGPointMake(L + W * (1420.0/1920), T + H * (85.0/1080));
+        case PK_MINUS: return CGPointMake(L + W * (1360.0/1920), T + H * (85.0/1080));
+        case PK_L:     return CGPointMake(L + W * (1632.0/1920), T + H * (355.0/1080));
+        case PK_R:     return CGPointMake(L + W * (1819.0/1920), T + H * (720.0/1080));
+        case PK_ZL:    return CGPointMake(L + W * (1816.0/1920), T + H * (476.0/1080));
+        case PK_ZR:    return CGPointMake(L + W * (1767.0/1920), T + H * (954.0/1080));
+        case PK_MENU:  return CGPointMake(L + W * 0.972, T + H * 0.055);
         default:       return CGPointMake(L + W * 0.5, T + H * 0.5);
     }
 }
@@ -198,15 +233,14 @@ static int pk_menu_gen;
     [self pkLoadLayout];
     CGFloat u = self.u * pk_scale * (pk_btn_scale[i] ? pk_btn_scale[i] : 1);
     switch (i) {
-        case PK_JUMP: return 42 * u;
-        case PK_ATK: return 30 * u;
-        case PK_R: case PK_ZR: return 29 * u;
-        case PK_L: return 23 * u;
-        case PK_ZL: return 21 * u;
-        case PK_HEAL: return 20 * u;
-        case PK_USE: return 20 * u;
-        case PK_MENU: return 18 * u;
-        case PK_OK: case PK_MINUS: return 15 * u;
+        // Literal B1 sizes (canvas units x 430/1080 / 2 = radius u).
+        case PK_JUMP: return 44 * u;
+        case PK_ATK: case PK_R: case PK_ZR: return 34 * u;
+        case PK_USE: return 28 * u;
+        case PK_L: case PK_ZL: return 25 * u;
+        case PK_HEAL: return 22 * u;
+        case PK_MENU: return 14 * u;
+        case PK_OK: case PK_MINUS: return 12 * u;
         default: return 20 * u;
     }
 }
@@ -221,11 +255,11 @@ static int pk_menu_gen;
 - (CGPoint)pkStickHome {
     [self pkLoadLayout];
     CGRect s = self.corner; CGFloat u = self.u;
-    return [self pkClamp:CGPointMake(CGRectGetMinX(s) + s.size.width * 0.090 + pk_stick_off[0] * u,
-                                     CGRectGetMinY(s) + s.size.height * 0.680 + pk_stick_off[1] * u)
+    return [self pkClamp:CGPointMake(CGRectGetMinX(s) + s.size.width * (320.0/1920) + pk_stick_off[0] * u,
+                                     CGRectGetMinY(s) + s.size.height * (795.0/1080) + pk_stick_off[1] * u)
                   radius:[self pkStickR]];
 }
-- (CGFloat)pkStickR { [self pkLoadLayout]; return 58 * self.u * pk_scale * pk_stick_scale; }
+- (CGFloat)pkStickR { [self pkLoadLayout]; return 60 * self.u * pk_scale * pk_stick_scale; }
 static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL);
 }
@@ -318,7 +352,10 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
         CGPathRef ip = pkIconPath(i, c, r);
         pk_icon[i].path = ip; CGPathRelease(ip);
         pk_icon[i].lineWidth = fmax(1.2, r * 0.085);
-        pk_icon[i].hidden = (i == PK_MENU);
+        pk_icon[i].hidden = YES;  // literal sprite replaces drawn icon
+        pk_img[i].frame = CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r);
+        pk_img[i].hidden = (i == PK_MENU);
+        pk_img[i].opacity = pk_opacity;
         [self pkPlaceLabel:pk_lab[i] center:c size:(r > 28 * u ? 15 : 12) * u * (pk_btn_scale[i] ? pk_btn_scale[i] : 1)];
     }
     // Small D-pad: four arm wedges around its centre.
@@ -338,10 +375,14 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
         pk_dpad_icon[i].fillColor = [UIColor colorWithRed:0.91 green:0.75 blue:0.41 alpha:0.9].CGColor;
         pk_dpad_icon[i].strokeColor = NULL; pk_dpad_icon[i].opacity = pk_opacity;
     }
+    for (int i = 0; i < 4; i++) { pk_dpad[i].hidden = !pk_editing; pk_dpad_icon[i].hidden = !pk_editing; }
     CGPoint home = pk_stick_active ? pk_stick_origin : [self pkStickHome];
+    CGFloat sr = [self pkStickR];
+    pk_stick_base_img.frame = CGRectMake(home.x - sr, home.y - sr, 2 * sr, 2 * sr);
+    pk_stick_base_img.opacity = pk_opacity;
     CGPathRef rp = pkCircle(home, [self pkStickR]);
     pk_ring.path = rp; pk_ring.shadowPath = rp; CGPathRelease(rp);
-    CGFloat k = 26 * u * pk_scale * pk_stick_scale;
+    CGFloat k = 25 * u * pk_scale * pk_stick_scale;
     pk_knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
     CGPathRef kp = pkCircle(CGPointMake(k, k), k);
     pk_knob.path = kp; pk_knob.shadowPath = kp; CGPathRelease(kp);
@@ -418,14 +459,13 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     for (int i = 0; i < PK_N; i++) {
         BOOL on = pk_editing || ((pk_btn_bits >> pk_bit[i]) & 1);
-        pk_key[i].fillColor = [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:on ? 0.38 : 0.10].CGColor;
+        pk_key[i].fillColor = [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:on ? 0.22 : 0].CGColor;
         pk_lab[i].foregroundColor = [UIColor colorWithRed:0.92 green:0.70 blue:0.45 alpha:1].CGColor;
         pk_key[i].opacity = pk_lab[i].opacity = pk_icon[i].opacity = pk_opacity;
         pk_icon[i].strokeColor = [UIColor colorWithRed:0.91 green:0.75 blue:0.41 alpha:on ? 1 : 0.9].CGColor;
         BOOL sel = pk_editing && pk_sel == i;
-        pk_key[i].strokeColor = sel ? [UIColor whiteColor].CGColor
-            : [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:0.9].CGColor;
-        pk_key[i].lineWidth = sel ? 3 : 1.5;
+        pk_key[i].strokeColor = sel ? [UIColor whiteColor].CGColor : NULL;
+        pk_key[i].lineWidth = sel ? 3 : 0;
     }
     static const int db[4] = {B_UP, B_RIGHT, B_DOWN, B_LEFT};
     for (int i = 0; i < 4; i++) {
@@ -444,10 +484,13 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
         if (d > R) { o.x *= R / d; o.y *= R / d; }
     }
     pk_knob.position = CGPointMake(home.x + o.x, home.y + o.y);
+    CGFloat kr = 25 * self.u * pk_scale * pk_stick_scale;
+    pk_stick_knob_img.frame = CGRectMake(home.x + o.x - kr, home.y + o.y - kr, 2 * kr, 2 * kr);
+    pk_stick_knob_img.opacity = pk_opacity;
     BOOL ssel = pk_editing && pk_sel == PK_N + 1;
-    pk_knob.fillColor = [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:pk_stick_active ? 0.38 : 0.16].CGColor;
-    pk_ring.strokeColor = ssel ? [UIColor whiteColor].CGColor : [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:0.55].CGColor;
-    pk_ring.lineWidth = ssel ? 3 : 1.5;
+    pk_knob.fillColor = NULL;
+    pk_ring.strokeColor = ssel ? [UIColor whiteColor].CGColor : NULL;
+    pk_ring.lineWidth = ssel ? 3 : 0;
     pk_ring.opacity = pk_knob.opacity = pk_opacity;
     pk_ring.hidden = pk_knob.hidden = NO;
     [CATransaction commit];
@@ -459,8 +502,8 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
     _ring.hidden = _knob.hidden = _swap.hidden = YES;
     _run.hidden = _aim.hidden = _throw.hidden = YES;
     _gas.hidden = _brake.hidden = YES;
-    for (int i = 0; i < PK_N; i++) { pk_key[i].hidden = NO; pk_icon[i].hidden = (i == PK_MENU); }
-    for (int i = 0; i < 4; i++) { pk_dpad[i].hidden = NO; pk_dpad_icon[i].hidden = NO; }
+    for (int i = 0; i < PK_N; i++) { pk_key[i].hidden = NO; pk_icon[i].hidden = YES; pk_img[i].hidden = (i == PK_MENU); }
+    for (int i = 0; i < 4; i++) { pk_dpad[i].hidden = !pk_editing; pk_dpad_icon[i].hidden = !pk_editing; }
     [CATransaction commit];
     [self setNeedsLayout];
 }
@@ -606,7 +649,7 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
             }
             continue;
         }
-        if (dist(p, [self pkDpadCenter]) <= [self pkDpadR] * 1.3) {
+        if (pk_editing && dist(p, [self pkDpadCenter]) <= [self pkDpadR] * 1.3) {
             [_owner setObject:@(PK_C_DPAD) forKey:t];
             continue;
         }

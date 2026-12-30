@@ -88,7 +88,7 @@ jobs:
           else
             gh release download inputs-v1 --repo Hithereniro/peak-blasphemy-data --pattern inputs.tar.gz --dir "$RUNNER_TEMP"
           fi
-          echo "efe0b78d023398002822ad833fc89439058133c6a1387c9a6bae45a2681b8778  $RUNNER_TEMP/inputs.tar.gz" | shasum -a 256 -c -
+          echo "57392c9e53f95f576c00928fe199c3faabc3b3de02d58d727d8bd5f686660cd7  $RUNNER_TEMP/inputs.tar.gz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/inputs.tar.gz" -C "$RUNNER_TEMP/inputs"
           ls -la "$RUNNER_TEMP/inputs"
           test ! -e "$RUNNER_TEMP/inputs/romfs.img"
@@ -118,6 +118,8 @@ jobs:
           cp "$RUNNER_TEMP/inputs/texture/texture_manifest.tsv" "$GD/texture_manifest.tsv"
           test -f "$RUNNER_TEMP/inputs/texture/bundle_manifest.tsv" || { echo 'bundle manifest missing in private inputs: coverage gate fails'; exit 1; }
           cp "$RUNNER_TEMP/inputs/texture/bundle_manifest.tsv" "$GD/bundle_manifest.tsv"
+          test -d "$RUNNER_TEMP/inputs/touch-icons" || { echo 'touch icons missing in private inputs: b1-literal gate fails'; exit 1; }
+          mkdir -p "$GD/touch-icons" && cp "$RUNNER_TEMP/inputs/touch-icons"/*.png "$GD/touch-icons/" && ls "$GD/touch-icons" | wc -l
           python3 - "$GD/bundle_manifest.tsv" <<'PYEOF'
           import csv, collections, hashlib, sys
           data = open(sys.argv[1], 'rb').read()
@@ -239,7 +241,7 @@ jobs:
                     b'guest memory: anonymous', b'F_PUNCHHOLE',
                     b'flush-unlocked', b'flush_ms=',
                     b'peak-touch-edit', b'peak_touch_layout.txt', b'EDIT CONTROLS',
-                    b'peak-touch-v2', b'b1-layout', b'b1-icons', b'[peak-plateau]', b'plateau_trims=', b'plateau_evict=', b'DM_PEAK_PLATEAU',
+                    b'peak-touch-v2', b'b1-literal', b'dm/touch-icons', b'[peak-plateau]', b'plateau_trims=', b'plateau_evict=', b'DM_PEAK_PLATEAU',
                     b'[texcache] capture registered', b'capture_manifest_hit=',
                     b'storage-check-after-archive-load', b'building-skipped-storage-complete',
                     b'checkpoint-never-truncated',
@@ -253,6 +255,7 @@ jobs:
               print(s, s in data); assert s in data, s
           for zh in ('\u5f00\u59cb\u6e38\u620f', '\u4e91\u5b58\u6863', '\u5954\u8dd1'):
               assert zh.encode() not in data, zh
+          icons=[n for n in names if '/dm/touch-icons/' in n and n.endswith('.png')]; print('touch-icons',len(icons),icons); assert len(icons)==12, icons
           print('verify ok')
           PYEOF
       - name: upload IPA to private data repo only

@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 37  # v37: test16 B1 drawn gold icons (sword/arrow/plus/door/bag/map/hands/shield/swirl/dash, names only MENU, dpad arrows), v36: test15 B1 iOS layout default (fractions, gold ring/fill, editor/per-button/light kept), v35: test14 touch editor v2 (per-button/dpad/stick resize 0.5-1.8, ALL global slider, LIGHT opacity 0.15-1 saved, layout v2 backward compatible), v34: test13 long-play plateau guard (stale-LRU texcache trim to 75% cap, 32MB/stat budget, periodic ghost/spare/staging purge, [peak-plateau] counters, DM_PEAK_PLATEAU=0 off), v33: test12 touch cast fix ((NSString *)t.string).length, v32: configurable touch editor (long-press MENU, drag/resize/reset, Documents/peak_touch_layout.txt, default exact), v31: test11 flush-unlocked (pipeline-cache flush never holds cache_mu; serialize/probe/bisect on rebuilt archives, commit-only lock), v30 guest_file + v29 capture + v28 storage-complete skip kept
+OVERLAY_VERSION = 38  # v38: test17 B1 literal touch sprites+geometry private inputs dm/touch-icons no drawn substitute dpad hidden unless editing, v37: test16 B1 drawn gold icons (sword/arrow/plus/door/bag/map/hands/shield/swirl/dash, names only MENU, dpad arrows), v36: test15 B1 iOS layout default (fractions, gold ring/fill, editor/per-button/light kept), v35: test14 touch editor v2 (per-button/dpad/stick resize 0.5-1.8, ALL global slider, LIGHT opacity 0.15-1 saved, layout v2 backward compatible), v34: test13 long-play plateau guard (stale-LRU texcache trim to 75% cap, 32MB/stat budget, periodic ghost/spare/staging purge, [peak-plateau] counters, DM_PEAK_PLATEAU=0 off), v33: test12 touch cast fix ((NSString *)t.string).length, v32: configurable touch editor (long-press MENU, drag/resize/reset, Documents/peak_touch_layout.txt, default exact), v31: test11 flush-unlocked (pipeline-cache flush never holds cache_mu; serialize/probe/bisect on rebuilt archives, commit-only lock), v30 guest_file + v29 capture + v28 storage-complete skip kept
 
 
 def say(message):
@@ -80,7 +80,11 @@ def classic_engine(cache):
                     'if [ -f "$GD/bundle_manifest.tsv" ]; then\n'
                     '  MAPS+=("$P/dm/bundle_manifest.tsv=$GD/bundle_manifest.tsv")\n'
                     '  t "bundle manifest packed: $(wc -l < "$GD/bundle_manifest.tsv") lines"\n'
-                    'else t "[RED] no bundle manifest in profile: coverage gate will fail"; fi\n')
+                    'else t "[RED] no bundle manifest in profile: coverage gate will fail"; fi\n'
+                    'if [ -d "$GD/touch-icons" ]; then\n'
+                    '  for f in "$GD/touch-icons"/*.png; do MAPS+=("$P/dm/touch-icons/$(basename "$f")=$f"); done\n'
+                    '  t "b1-literal touch icons packed: $(ls "$GD/touch-icons" | wc -l)"\n'
+                    'else t "[RED] no touch icons in profile: b1-literal gate will fail"; fi\n')
             hook += '\nif [ -n "${TONTON_SHARED_HOOK:-}" ]; then\n' + (
                 '  "${TONTON_SHARED_PYTHON}" "$TONTON_SHARED_HOOK" build-framework'
                 ' "$IOS_SOURCE/../.." "$PATCHED" "$W" "$GAME" "$DM_IOS_DEPLOYMENT_TARGET"'
