@@ -81,6 +81,25 @@
 //    only that shard's pending segment, counted archive-missing with
 //    its pair labels listed for retry-only-missing next launch. The
 //    rest persist and the checkpoint is kept with a missing list.
+// Test11 defect (proof, log-83d20167): guest_file=1 fixed RAM
+// (footprint 735MB avail 1612MB frame 1500), then the 30s timer flush
+// froze the game: shard0 serialize fail, probe_ms=1282, bisect
+// attempts=15, shard1 probe 1105ms... frames stopped, inputs kept
+// arriving. Root: nvn_cache_flush held cache_mu across all 8 shards'
+// serialize/probe/bisect, and nvn_cached_render locks cache_mu per
+// pipeline, so save-select's new pipelines blocked for minutes.
+// Fix here, flush-unlocked: flush never holds cache_mu across disk or
+// serialize work. Per shard it snapshots the pending segment under
+// cache_mu (adds during the flush append to the next segment), then
+// unlocked, on a flush-owned rebuilt archive only (retained shard
+// file + segment descriptors -- the live archive is never serialized
+// or mutated by flush, so lookups/adds keep using it), it serializes,
+// probes and bisects exactly as before. cache_mu is retaken only to
+// commit counters/quarantine/retry labels and swap in the rebuilt
+// archive. A separate flush_mu serializes concurrent flushes; they
+// queue on flush_mu, never on the pipeline path. Bake flush semantics
+// unchanged (caller still waits for persistence), gameplay timer/batch
+// flushes can no longer block pipeline creation.
 #define PCLOG(...) do { fprintf(stderr, "[pipeline-cache] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 // Label only, for logs. NEVER bump this to partition storage and
 // never fold it (or overlay/quarantine changes) into the archive
@@ -499,8 +518,12 @@ void nvn_cache_snapshot(nvn_cache_status *out) {
     *out = last;
 }
 // Fresh archive seeded from the shard's retained file (last good save),
-// or empty when no file exists yet. Caller holds cache_mu.
-static id<MTLBinaryArchive> archive_from_file_locked(int i) {
+// or empty when no file exists yet. Flush-owned object: called unlocked
+// under flush_mu only (cache_device/cache_dir are set once in
+// cache_init under cache_mu before any flush snapshot can see them,
+// and flush_mu is the only renamer of shard files, so the retained
+// file cannot change under this read).
+static id<MTLBinaryArchive> archive_from_file(int i) {
     if (!cache_device) return nil;
     MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
     NSString *file = shard_file(i);
@@ -534,25 +557,37 @@ static NSString *descriptor_label(id descriptor) {
         return ((MTLRenderPipelineDescriptor *)descriptor).label ?: descriptor_pair_key(descriptor);
     return descriptor_signature(descriptor);
 }
-// Drop only this shard's pending segment, counted archive-missing.
-// Transient IO drops list their pair labels for retry-only-missing
-// next launch; poison/size drops are permanent honest missing. The
-// retained shard file and every other shard persist untouched, the
-// checkpoint is kept, and write_failed never latches for a segment.
-static void drop_pending_locked(int i, BOOL retry, const char *reason) {
-    cache_shard *sh = &shards[i];
-    NSUInteger n = sh->pending.count;
-    if (retry && n) {
-        if (!retry_labels) retry_labels = [NSMutableArray array];
-        for (id descriptor in sh->pending) [retry_labels addObject:descriptor_label(descriptor)];
+// Drops collected unlocked during one shard flush, committed under
+// cache_mu in one short critical section. Nothing in the unlocked
+// phase touches quarantine_set, retry_labels, counters or shard
+// fields directly.
+typedef struct {
+    NSMutableArray<NSString *> *quarantine_keys;  // pairs/signatures to union in
+    NSMutableArray<NSString *> *retry;            // transient-drop pair labels
+    unsigned quarantined, bulk, missing;
+} flush_drops;
+static void drops_init(flush_drops *d) {
+    d->quarantine_keys = [NSMutableArray array];
+    d->retry = [NSMutableArray array];
+    d->quarantined = d->bulk = d->missing = 0;
+}
+// Caller holds cache_mu. segment_dropped = segment descriptors not
+// persisted (quarantined + bulk + missing); added is decremented by
+// exactly that, so added - pending.count stays the persisted count.
+static void commit_drops_locked(int i, flush_drops *d, unsigned segment_dropped) {
+    if (d->quarantine_keys.count) {
+        if (!quarantine_set) quarantine_set = [NSMutableSet set];
+        [quarantine_set addObjectsFromArray:d->quarantine_keys];
     }
-    archive_missing_total += n;
-    sh->added = sh->added >= n ? sh->added - n : sh->saved;
-    [sh->pending removeAllObjects];
-    sh->archive = archive_from_file_locked(i);
-    PCLOG("archive-missing shard=%d dropped_segment=%lu reason=%s retry-only-missing=%d "
-          "archive_missing=%llu checkpoint-kept whole_rebake=0",
-          i, (unsigned long)n, reason, (int)retry, archive_missing_total);
+    quarantined_total += d->quarantined;
+    bulk_skipped_total += d->bulk;
+    archive_missing_total += d->missing;
+    if (d->retry.count) {
+        if (!retry_labels) retry_labels = [NSMutableArray array];
+        [retry_labels addObjectsFromArray:d->retry];
+    }
+    cache_shard *sh = &shards[i];
+    sh->added = sh->added >= segment_dropped ? sh->added - segment_dropped : sh->saved;
     aggregate_locked();
 }
 NSArray<NSString *> *nvn_cache_retry_labels(void) {
@@ -561,14 +596,16 @@ NSArray<NSString *> *nvn_cache_retry_labels(void) {
     pthread_mutex_unlock(&cache_mu);
     return out;
 }
-// Serialize retained-file + descriptors to temp. Returns the archive
-// on success (temp then holds exactly that archive), nil on failure.
-// EMFILE is FD pressure, not poison: one retry after pools drain.
-static id<MTLBinaryArchive> try_serialize_locked(int i, NSArray *descriptors,
-                                                 NSString *temp, NSString **why) {
+// Serialize retained-file + descriptors to temp on a flush-owned
+// rebuilt archive (never the live archive). Returns the rebuilt
+// archive on success (temp then holds exactly that archive), nil on
+// failure. EMFILE is FD pressure, not poison: one retry after pools
+// drain. Unlocked; caller holds flush_mu.
+static id<MTLBinaryArchive> try_serialize(int i, NSArray *descriptors,
+                                          NSString *temp, NSString **why) {
     for (int attempt = 0; attempt < 2; attempt++) {
         @autoreleasepool {
-            id<MTLBinaryArchive> a = archive_from_file_locked(i);
+            id<MTLBinaryArchive> a = archive_from_file(i);
             if (!a) { if (why) *why = @"archive-unavailable"; return nil; }
             for (id descriptor in descriptors)
                 if (!archive_add_descriptor(a, descriptor)) {
@@ -592,17 +629,15 @@ static id<MTLBinaryArchive> try_serialize_locked(int i, NSArray *descriptors,
 // good accumulates proven-serializable descriptors; *out_archive is
 // the last successful serialize (temp holds it). Attempts are capped:
 // past the cap the remaining chunk drops as honest missing.
-static void bisect_serialize_locked(int i, NSArray *chunk, NSMutableArray *good,
-                                    NSString *temp, id<MTLBinaryArchive> *out_archive,
-                                    unsigned *attempts, unsigned *dropped) {
-    cache_shard *sh = &shards[i];
+// Unlocked; drops are collected, not committed.
+static void bisect_serialize(int i, NSArray *chunk, NSMutableArray *good,
+                             NSString *temp, id<MTLBinaryArchive> *out_archive,
+                             unsigned *attempts, flush_drops *drops) {
     if (!chunk.count) return;
     if (*attempts >= 96) {
         for (id descriptor in chunk) {
-            if (!quarantine_set) quarantine_set = [NSMutableSet set];
-            [quarantine_set addObject:descriptor_pair_key(descriptor)];
-            quarantined_total++; (*dropped)++;
-            if (sh->added) sh->added--;
+            [drops->quarantine_keys addObject:descriptor_pair_key(descriptor)];
+            drops->quarantined++;
         }
         PCLOG("archive-missing shard=%d bisect attempt cap: dropped=%lu checkpoint-kept whole_rebake=0",
               i, (unsigned long)chunk.count);
@@ -612,45 +647,45 @@ static void bisect_serialize_locked(int i, NSArray *chunk, NSMutableArray *good,
     [trial addObjectsFromArray:chunk];
     (*attempts)++;
     NSString *why = nil;
-    id<MTLBinaryArchive> a = try_serialize_locked(i, trial, temp, &why);
+    id<MTLBinaryArchive> a = try_serialize(i, trial, temp, &why);
     if (a) { [good addObjectsFromArray:chunk]; *out_archive = a; return; }
     if (chunk.count == 1) {
         id descriptor = chunk[0];
-        if (!quarantine_set) quarantine_set = [NSMutableSet set];
-        [quarantine_set addObject:descriptor_pair_key(descriptor)];
-        [quarantine_set addObject:descriptor_signature(descriptor)];
-        quarantined_total++; (*dropped)++;
-        if (sh->added) sh->added--;
+        [drops->quarantine_keys addObject:descriptor_pair_key(descriptor)];
+        [drops->quarantine_keys addObject:descriptor_signature(descriptor)];
+        drops->quarantined++;
         PCLOG("archive quarantine shard=%d bisect-dropped pair=%s signature=%s error=%s checkpoint-kept",
               i, descriptor_pair_key(descriptor).UTF8String,
               descriptor_signature(descriptor).UTF8String, why.UTF8String ?: "-");
         return;
     }
     NSUInteger half = chunk.count / 2;
-    bisect_serialize_locked(i, [chunk subarrayWithRange:NSMakeRange(0, half)],
-                            good, temp, out_archive, attempts, dropped);
-    bisect_serialize_locked(i, [chunk subarrayWithRange:NSMakeRange(half, chunk.count - half)],
-                            good, temp, out_archive, attempts, dropped);
+    bisect_serialize(i, [chunk subarrayWithRange:NSMakeRange(0, half)],
+                     good, temp, out_archive, attempts, drops);
+    bisect_serialize(i, [chunk subarrayWithRange:NSMakeRange(half, chunk.count - half)],
+                     good, temp, out_archive, attempts, drops);
 }
-// Serialize-failure quarantine, bulk first (test6): pending descriptors
+// Serialize-failure quarantine, bulk first (test6): segment descriptors
 // whose pair is already quarantined are dropped in bulk with no
 // serialize-retry. Each remaining candidate is probed ONCE on an empty
 // trial archive inside its own autorelease pool. Probe-accepted
 // descriptors go to the caller, which bisects if the combined
-// serialize still fails (test6b). Caller holds cache_mu.
-static NSArray *quarantine_probe_locked(int i) {
-    cache_shard *sh = &shards[i];
-    NSArray *pending = sh->pending ? [sh->pending copy] : @[];
+// serialize still fails (test6b). Unlocked; `known` is the quarantine
+// snapshot taken under cache_mu, extended locally as pairs prove
+// poison so later variants bulk-drop exactly as before.
+static NSArray *quarantine_probe(int i, NSArray *segment,
+                                 NSMutableSet<NSString *> *known,
+                                 flush_drops *drops,
+                                 uint64_t snapshot_added, uint64_t snapshot_saved) {
     NSMutableArray *accepted = [NSMutableArray array];
     unsigned dropped = 0, bulk_dropped = 0, probes = 0;
     uint64_t probe_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSString *probe = [cache_dir stringByAppendingPathComponent:
                        [NSString stringWithFormat:@"pipelines-%d.probe", i]];
-    for (id descriptor in pending) {
+    for (id descriptor in segment) {
         NSString *pair = descriptor_pair_key(descriptor);
-        if (quarantine_set && [quarantine_set containsObject:pair]) {
-            bulk_dropped++; bulk_skipped_total++; dropped++;
-            if (sh->added) sh->added--;
+        if ([known containsObject:pair]) {
+            bulk_dropped++; drops->bulk++; dropped++;
             continue;
         }
         BOOL ok = NO; NSString *why = nil;
@@ -674,144 +709,233 @@ static NSArray *quarantine_probe_locked(int i) {
             [accepted addObject:descriptor];
         } else {
             NSString *sig = descriptor_signature(descriptor);
-            if (!quarantine_set) quarantine_set = [NSMutableSet set];
-            [quarantine_set addObject:pair];
-            [quarantine_set addObject:sig];
-            quarantined_total++; dropped++;
-            if (sh->added) sh->added--;
-            PCLOG("archive quarantine shard=%d dropped=%u quarantined_total=%llu pair=%s signature=%s error=%s",
-                  i, dropped, quarantined_total, pair.UTF8String,
+            [known addObject:pair];
+            [known addObject:sig];
+            [drops->quarantine_keys addObject:pair];
+            [drops->quarantine_keys addObject:sig];
+            drops->quarantined++; dropped++;
+            PCLOG("archive quarantine shard=%d dropped=%u pair=%s signature=%s error=%s",
+                  i, dropped, pair.UTF8String,
                   sig.UTF8String, why.UTF8String ?: "-");
         }
     }
     [NSFileManager.defaultManager removeItemAtPath:probe error:nil];
-    PCLOG("archive quarantine rebuild shard=%d pending=%lu accepted=%lu dropped=%u bulk_dropped=%u probes=%u probe_ms=%llu added=%llu saved=%llu bulk_skipped=%llu",
-          i, (unsigned long)pending.count, (unsigned long)accepted.count,
+    PCLOG("archive quarantine rebuild shard=%d pending=%lu accepted=%lu dropped=%u bulk_dropped=%u probes=%u probe_ms=%llu added=%llu saved=%llu flush-unlocked",
+          i, (unsigned long)segment.count, (unsigned long)accepted.count,
           dropped, bulk_dropped, probes,
           (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - probe_t0) / 1000000),
-          sh->added, sh->saved, bulk_skipped_total);
+          snapshot_added, snapshot_saved);
     return accepted;
 }
-// Flush one dirty shard. Caller holds cache_mu. One shard failure
-// drops only its segment (archive-missing / quarantine bisect); it
-// never latches write_failed and never invalidates the checkpoint.
-static void flush_shard_locked(int i) {
+// Flush one dirty shard, flush-unlocked (test11). Caller holds
+// flush_mu, never cache_mu across serialize/probe/bisect/disk work.
+// Snapshot under cache_mu: the pending segment swaps out (adds during
+// the flush append to the next segment and keep using the live
+// archive, which flush never touches). All serialize work happens on
+// flush-owned rebuilt/trial archives. Commit under cache_mu only:
+// counters, quarantine, retry labels, saved, archive swap. One shard
+// failure drops only its segment (archive-missing / quarantine
+// bisect); it never latches write_failed, never invalidates the
+// checkpoint, and the live archive keeps serving the segment's
+// pipelines from memory either way. Returns 1 when saved advanced.
+static int flush_shard(int i, int *processed) {
+    NSArray *segment; uint64_t snapshot_added, snapshot_saved;
+    NSMutableSet<NSString *> *known;
+    pthread_mutex_lock(&cache_mu);
     cache_shard *sh = &shards[i];
-    if (!sh->archive || sh->added == sh->saved) return;
+    if (!sh->archive || sh->added == sh->saved) {
+        pthread_mutex_unlock(&cache_mu);
+        return 0;
+    }
+    segment = sh->pending ? [sh->pending copy] : @[];
+    sh->pending = [NSMutableArray array];   // adds during flush: next segment
+    snapshot_added = sh->added;
+    snapshot_saved = sh->saved;
+    known = quarantine_set ? [quarantine_set mutableCopy] : [NSMutableSet set];
+    pthread_mutex_unlock(&cache_mu);
+    *processed = 1;
+
+    flush_drops drops; drops_init(&drops);
     NSString *file = shard_file(i);
     NSString *temp = [cache_dir stringByAppendingPathComponent:
                       [NSString stringWithFormat:@"pipelines-%d.pending", i]];
-    struct statvfs space; NSError *error = nil;
+    struct statvfs space;
     uint64_t free_bytes = 0;
     BOOL space_ok = !statvfs(cache_dir.fileSystemRepresentation, &space);
     if (space_ok) free_bytes = (uint64_t)space.f_bavail * space.f_frsize;
     if (!space_ok || free_bytes <= CACHE_RESERVE_BYTES) {
-        flush_failures++;
-        PCLOG("persistence failed shard=%d stage=space free=%lluMB reserve=%lluMB; segment dropped, previous shard file retained",
+        PCLOG("persistence failed shard=%d stage=space free=%lluMB reserve=%lluMB; segment dropped, previous shard file retained flush-unlocked",
               i, free_bytes >> 20, CACHE_RESERVE_BYTES >> 20);
-        drop_pending_locked(i, YES, "space");
-        return;
+        drops.missing += (unsigned)segment.count;
+        for (id descriptor in segment) [drops.retry addObject:descriptor_label(descriptor)];
+        pthread_mutex_lock(&cache_mu);
+        flush_failures++;
+        commit_drops_locked(i, &drops, (unsigned)segment.count);
+        PCLOG("archive-missing shard=%d dropped_segment=%lu reason=space retry-only-missing=1 "
+              "archive_missing=%llu checkpoint-kept whole_rebake=0",
+              i, (unsigned long)segment.count, archive_missing_total);
+        pthread_mutex_unlock(&cache_mu);
+        return 0;
     }
-    BOOL ok = [sh->archive serializeToURL:[NSURL fileURLWithPath:temp] error:&error];
+    // Primary: retained file + segment on a rebuilt archive. Same
+    // content the live archive held, so poison behaviour is identical;
+    // the live archive stays in service for lookups/adds throughout.
+    NSString *why = nil;
+    id<MTLBinaryArchive> rebuilt = try_serialize(i, segment, temp, &why);
+    NSArray *candidate = segment;
     const char *stage = "serialize";
-    if (!ok) {
-        PCLOG("persistence failed shard=%d stage=serialize added=%llu pending=%lu free=%lluMB: %s; archive quarantine probe+bisect",
-              i, sh->added, (unsigned long)sh->pending.count, free_bytes >> 20,
-              error ? error.localizedDescription.UTF8String : "-");
-        NSArray *accepted = quarantine_probe_locked(i);
+    if (!rebuilt) {
+        PCLOG("persistence failed shard=%d stage=serialize added=%llu pending=%lu free=%lluMB: %s; archive quarantine probe+bisect flush-unlocked",
+              i, snapshot_added, (unsigned long)segment.count, free_bytes >> 20,
+              why.UTF8String ?: "-");
+        NSArray *accepted = quarantine_probe(i, segment, known, &drops,
+                                             snapshot_added, snapshot_saved);
         // Combined serialize, bisecting on failure: probe-accepted is
         // not proof (test6b accepted=20, serialize still poisoned).
         NSMutableArray *good = [NSMutableArray array];
-        id<MTLBinaryArchive> rebuilt = nil;
-        unsigned attempts = 0, bisect_dropped = 0;
-        NSString *why = nil;
-        rebuilt = try_serialize_locked(i, accepted, temp, &why);
+        unsigned attempts = 0;
+        unsigned quarantined_before = drops.quarantined;
+        rebuilt = try_serialize(i, accepted, temp, &why);
         if (rebuilt) {
             [good addObjectsFromArray:accepted];
         } else if (accepted.count) {
-            PCLOG("archive-missing shard=%d probe accepted=%lu but combined serialize failed (%s); bisecting segment, checkpoint-kept",
+            PCLOG("archive-missing shard=%d probe accepted=%lu but combined serialize failed (%s); bisecting segment, checkpoint-kept flush-unlocked",
                   i, (unsigned long)accepted.count, why.UTF8String ?: "-");
-            bisect_serialize_locked(i, accepted, good, temp, &rebuilt,
-                                    &attempts, &bisect_dropped);
+            bisect_serialize(i, accepted, good, temp, &rebuilt,
+                             &attempts, &drops);
             if (!rebuilt)   // every descriptor dropped: retained alone
-                rebuilt = try_serialize_locked(i, @[], temp, &why);
-            PCLOG("archive quarantine bisect shard=%d accepted=%lu kept=%lu bisect_dropped=%u attempts=%u checkpoint-kept whole_rebake=0",
+                rebuilt = try_serialize(i, @[], temp, &why);
+            PCLOG("archive quarantine bisect shard=%d accepted=%lu kept=%lu bisect_dropped=%u attempts=%u checkpoint-kept whole_rebake=0 flush-unlocked",
                   i, (unsigned long)accepted.count, (unsigned long)good.count,
-                  bisect_dropped, attempts);
+                  drops.quarantined - quarantined_before, attempts);
         } else {
-            rebuilt = try_serialize_locked(i, @[], temp, &why);
+            rebuilt = try_serialize(i, @[], temp, &why);
         }
         if (!rebuilt) {
             // Retained file itself will not serialize: keep it untouched
             // on disk, drop only the pending segment for retry.
-            flush_failures++;
-            sh->pending = [accepted mutableCopy];
-            PCLOG("persistence failed shard=%d stage=serialize-retained error=%s; previous shard file retained untouched",
+            drops.missing += (unsigned)accepted.count;
+            for (id descriptor in accepted) [drops.retry addObject:descriptor_label(descriptor)];
+            PCLOG("persistence failed shard=%d stage=serialize-retained error=%s; previous shard file retained untouched flush-unlocked",
                   i, why.UTF8String ?: "-");
-            drop_pending_locked(i, YES, "serialize-retained");
+            pthread_mutex_lock(&cache_mu);
+            flush_failures++;
+            commit_drops_locked(i, &drops, (unsigned)segment.count);
+            PCLOG("archive-missing shard=%d dropped_segment=%lu reason=serialize-retained retry-only-missing=1 "
+                  "archive_missing=%llu checkpoint-kept whole_rebake=0",
+                  i, (unsigned long)accepted.count, archive_missing_total);
+            pthread_mutex_unlock(&cache_mu);
             [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
-            return;
+            return 0;
         }
-        sh->archive = rebuilt;
-        sh->pending = [good mutableCopy];
-        ok = YES; stage = "serialize-after-quarantine";
+        candidate = good;
+        stage = "serialize-after-quarantine";
     }
     NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:temp error:nil];
     uint64_t bytes = attr ? [attr fileSize] : 0;
-    if (ok && (!bytes || bytes > CACHE_MAX_BYTES)) {
-        flush_failures++;
-        PCLOG("persistence failed shard=%d stage=size-cap bytes=%llu cap=%lluMB; segment dropped, previous shard file retained",
+    BOOL ok = YES;
+    if (!bytes || bytes > CACHE_MAX_BYTES) {
+        PCLOG("persistence failed shard=%d stage=size-cap bytes=%llu cap=%lluMB; segment dropped, previous shard file retained flush-unlocked",
               i, bytes, CACHE_MAX_BYTES >> 20);
-        drop_pending_locked(i, NO, "size-cap");
-        [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
-        return;
-    }
-    if (ok) {
-        stage = "fsync";
-        int fd = open(temp.fileSystemRepresentation, O_RDONLY);
-        ok = fd >= 0 && fsync(fd) == 0;
-        if (fd >= 0) close(fd);
-    }
-    if (ok) { stage = "rename"; ok = rename(temp.fileSystemRepresentation, file.fileSystemRepresentation) == 0; }
-    if (ok) {
-        sh->saved = sh->added;
-        sh->loaded = 1;
-        [sh->pending removeAllObjects];   // segment persisted; release descriptors
-        int fd = open(cache_dir.fileSystemRepresentation, O_RDONLY);
-        if (fd >= 0) { fsync(fd); close(fd); }
-        PCLOG("saved shard=%d added=%llu bytes=%llu free=%lluMB flush_failures=%d quarantined=%llu stage=%s",
-              i, sh->saved, bytes, free_bytes >> 20, flush_failures,
-              quarantined_total, stage);
-    } else {
+        drops.missing += (unsigned)candidate.count;
+        pthread_mutex_lock(&cache_mu);
         flush_failures++;
-        PCLOG("persistence failed shard=%d stage=%s (#%d) added=%llu bytes=%llu free=%lluMB: %s; previous shard file retained, segment dropped for retry",
-              i, stage, flush_failures, sh->added, bytes, free_bytes >> 20,
-              error ? error.localizedDescription.UTF8String : "no NSError (fsync/rename check)");
-        drop_pending_locked(i, YES, stage);
+        commit_drops_locked(i, &drops, (unsigned)segment.count);
+        PCLOG("archive-missing shard=%d dropped_segment=%lu reason=size-cap retry-only-missing=0 "
+              "archive_missing=%llu checkpoint-kept whole_rebake=0",
+              i, (unsigned long)candidate.count, archive_missing_total);
+        pthread_mutex_unlock(&cache_mu);
+        [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
+        return 0;
     }
-    [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
+    const char *serialize_stage = stage;
+    stage = "fsync";
+    int fd = open(temp.fileSystemRepresentation, O_RDONLY);
+    ok = fd >= 0 && fsync(fd) == 0;
+    if (fd >= 0) close(fd);
+    if (ok) { stage = "rename"; ok = rename(temp.fileSystemRepresentation, file.fileSystemRepresentation) == 0; }
+    if (!ok) {
+        drops.missing += (unsigned)candidate.count;
+        for (id descriptor in candidate) [drops.retry addObject:descriptor_label(descriptor)];
+        pthread_mutex_lock(&cache_mu);
+        flush_failures++;
+        commit_drops_locked(i, &drops, (unsigned)segment.count);
+        PCLOG("persistence failed shard=%d stage=%s (#%d) added=%llu bytes=%llu free=%lluMB; previous shard file retained, segment dropped for retry flush-unlocked",
+              i, stage, flush_failures, snapshot_added, bytes, free_bytes >> 20);
+        PCLOG("archive-missing shard=%d dropped_segment=%lu reason=%s retry-only-missing=1 "
+              "archive_missing=%llu checkpoint-kept whole_rebake=0",
+              i, (unsigned long)candidate.count, stage, archive_missing_total);
+        pthread_mutex_unlock(&cache_mu);
+        [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
+        return 0;
+    }
+    // Persisted. Merge adds that landed during the flush into the
+    // rebuilt archive before the swap, unlocked and bounded, so the
+    // swap does not open an archive-miss window for them. They stay
+    // in pending (file + pending is the persisted truth); the next
+    // flush rebuilds from the file and persists them. Adds past the
+    // bound simply miss once and recompile, as any archive miss does.
+    NSUInteger merged = 0;
+    for (int round = 0; round < 4; round++) {
+        pthread_mutex_lock(&cache_mu);
+        NSArray *next = shards[i].pending.count > merged
+            ? [shards[i].pending subarrayWithRange:
+               NSMakeRange(merged, shards[i].pending.count - merged)] : @[];
+        pthread_mutex_unlock(&cache_mu);
+        if (!next.count) break;
+        for (id descriptor in next) archive_add_descriptor(rebuilt, descriptor);
+        merged += next.count;
+    }
+    unsigned segment_dropped = (unsigned)(segment.count - candidate.count);
+    pthread_mutex_lock(&cache_mu);
+    commit_drops_locked(i, &drops, segment_dropped);
+    shards[i].saved = snapshot_added - segment_dropped;
+    shards[i].loaded = 1;
+    shards[i].archive = rebuilt;
     aggregate_locked();
+    uint64_t saved_now = shards[i].saved, quarantined_now = quarantined_total;
+    int failures_now = flush_failures;
+    pthread_mutex_unlock(&cache_mu);
+    int dir_fd = open(cache_dir.fileSystemRepresentation, O_RDONLY);
+    if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
+    PCLOG("saved shard=%d added=%llu bytes=%llu free=%lluMB flush_failures=%d quarantined=%llu stage=%s flush-unlocked",
+          i, saved_now, bytes, free_bytes >> 20, failures_now,
+          quarantined_now, serialize_stage);
+    return 1;
 }
+// Concurrent flushes queue here, never on cache_mu: pipeline creation
+// (cache_mu per pipeline) is never blocked by a flush (test11).
+static pthread_mutex_t flush_mu = PTHREAD_MUTEX_INITIALIZER;
 void nvn_cache_flush(void) {
     @autoreleasepool {
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        pthread_mutex_lock(&flush_mu);
         pthread_mutex_lock(&cache_mu);
-        if (!cache_dir || stats.disabled) { pthread_mutex_unlock(&cache_mu); return; }
-        int any_saved = 0;
+        int ready = cache_dir && !stats.disabled;
+        pthread_mutex_unlock(&cache_mu);
+        if (!ready) { pthread_mutex_unlock(&flush_mu); return; }
+        int any_saved = 0, processed = 0;
         for (int i = 0; i < CACHE_SHARDS; i++) {
-            uint64_t before = shards[i].saved;
-            flush_shard_locked(i);
-            if (shards[i].saved != before) any_saved = 1;
+            int shard_processed = 0;
+            if (flush_shard(i, &shard_processed)) any_saved = 1;
+            processed += shard_processed;
         }
-        aggregate_locked();
-        if (any_saved)
-            PCLOG("saved total added=%llu saved=%llu hits=%llu misses=%llu bypassed=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu archive_missing=%llu loaded_shards=%d",
-                  stats.added, stats.saved, stats.hits, stats.misses,
-                  stats.bypassed, stats.write_failed, stats.quarantined,
-                  stats.bulk_skipped, stats.archive_missing, stats.loaded_shards);
+        if (processed) {
+            pthread_mutex_lock(&cache_mu);
+            aggregate_locked();
+            nvn_cache_status s = stats;
+            pthread_mutex_unlock(&cache_mu);
+            PCLOG("flush-unlocked flush_ms=%llu shards_processed=%d saved total added=%llu saved=%llu hits=%llu misses=%llu bypassed=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu archive_missing=%llu loaded_shards=%d",
+                  (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000),
+                  processed, s.added, s.saved, s.hits, s.misses,
+                  s.bypassed, s.write_failed, s.quarantined,
+                  s.bulk_skipped, s.archive_missing, s.loaded_shards);
+            (void)any_saved;
+        }
         // Legacy identity directories are never deleted here: they are
         // the archive-adopt source and Hamza's stored build. The stable
         // identity means no new directories accumulate per build.
-        pthread_mutex_unlock(&cache_mu);
+        pthread_mutex_unlock(&flush_mu);
     }
 }
 void nvn_cache_flush_async(void) {

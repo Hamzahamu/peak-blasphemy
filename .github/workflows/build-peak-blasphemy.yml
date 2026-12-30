@@ -237,6 +237,7 @@ jobs:
                     b'DM_GUEST_FILE', b'DM_GUEST_FILE_CHUNK', b'DM_GUEST_FILE_DIR',
                     b'guest memory: in files', b'guest_file=', b'guest_file=1',
                     b'guest memory: anonymous', b'F_PUNCHHOLE',
+                    b'flush-unlocked', b'flush_ms=',
                     b'[texcache] capture registered', b'capture_manifest_hit=',
                     b'storage-check-after-archive-load', b'building-skipped-storage-complete',
                     b'checkpoint-never-truncated',
