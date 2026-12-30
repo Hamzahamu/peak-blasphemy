@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 31  # v31: test11 flush-unlocked (pipeline-cache flush never holds cache_mu; serialize/probe/bisect on rebuilt archives, commit-only lock), v30 guest_file + v29 capture + v28 storage-complete skip kept
+OVERLAY_VERSION = 32  # v32: configurable touch editor (long-press MENU, drag/resize/reset, Documents/peak_touch_layout.txt, default exact), v31: test11 flush-unlocked (pipeline-cache flush never holds cache_mu; serialize/probe/bisect on rebuilt archives, commit-only lock), v30 guest_file + v29 capture + v28 storage-complete skip kept
 
 
 def say(message):
@@ -278,6 +278,8 @@ def classic_engine(cache):
                     '@interface DmGamepad (PeakTouch)\n'
                     '- (CGRect)corner; - (CGRect)safe; - (CGFloat)u;\n'
                     '- (BOOL)peakEnabled; - (void)peakLayout; - (void)peakRefresh; - (void)peakApplyLayout;\n'
+                    '- (CGRect)pkPanelRect; - (CGRect)pkSliderRect; - (CGRect)pkDoneRect; - (CGRect)pkResetRect;\n'
+                    '- (void)pkSetEditing:(BOOL)on; - (void)pkSliderTo:(CGPoint)p;\n'
                     '- (void)peakTick; - (void)peakResetState;\n'
                     '- (void)peakTouchesBegan:(NSSet<UITouch *> *)ts;\n'
                     '- (void)peakTouchesMoved:(NSSet<UITouch *> *)ts;\n'
