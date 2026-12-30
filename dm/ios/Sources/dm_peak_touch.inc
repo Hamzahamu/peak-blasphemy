@@ -40,7 +40,7 @@ static uint64_t pk_btn_bits, pk_dpad_bits;
 // Configurable touch (NX2Apple-style editor, Hamza order): offsets in u
 // units from the default centres + one size scale, saved per game in
 // Documents/peak_touch_layout.txt, restored on launch. Zero offsets and
-// scale 1 are exactly the default Blasphemous-1 layout above.
+// scale 1 are exactly the default layout above.
 static CGFloat pk_off[PK_N][2], pk_dpad_off[2], pk_stick_off[2];
 static CGFloat pk_scale = 1;
 static BOOL pk_layout_loaded, pk_editing;
@@ -192,7 +192,7 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
 - (void)pkPlaceLabel:(CATextLayer *)t center:(CGPoint)c size:(CGFloat)fs {
     CTFontRef f = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem, fs, NULL);
     t.font = f; t.fontSize = fs;
-    CGFloat h = CTFontGetAscent(f) + CTFontGetDescent(f) + CTFontGetLeading(f), w = fs * fmax(4.2, (CGFloat)t.string.length * 0.62);
+    CGFloat h = CTFontGetAscent(f) + CTFontGetDescent(f) + CTFontGetLeading(f), w = fs * fmax(4.2, (CGFloat)((NSString *)t.string).length * 0.62);
     t.frame = CGRectMake(c.x - w / 2, c.y - h / 2, w, h);
     CFRelease(f);
 }
