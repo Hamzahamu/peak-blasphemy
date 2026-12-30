@@ -15,7 +15,7 @@
 //   ZL, ZR, small D-pad. Dynamic left stick centres where the finger
 //   lands. No camera drag (2D game): unclaimed touches do nothing.
 //   The stock diamond/shoulders are hidden.
-enum { PK_C_BTN = 20, PK_C_DPAD, PK_C_STICK, PK_C_CAM, PK_C_EDIT, PK_C_SLIDER };
+enum { PK_C_BTN = 20, PK_C_DPAD, PK_C_STICK, PK_C_CAM, PK_C_EDIT, PK_C_SLIDER, PK_C_LIGHT };
 enum { PK_ATK, PK_JUMP, PK_HEAL, PK_USE, PK_OK, PK_MENU, PK_MINUS,
        PK_L, PK_R, PK_ZL, PK_ZR, PK_N };
 static const int pk_bit[PK_N] = { B_Y, B_B, B_X, B_UP, B_A, B_PLUS,
@@ -43,9 +43,16 @@ static uint64_t pk_btn_bits, pk_dpad_bits;
 // scale 1 are exactly the default layout above.
 static CGFloat pk_off[PK_N][2], pk_dpad_off[2], pk_stick_off[2];
 static CGFloat pk_scale = 1;
+// Editor v2: per-control size multipliers (1 = exact default) + button
+// light/opacity (1 = exact default look). pk_sel: -1 = ALL (global
+// slider), 0..PK_N-1 button, PK_N dpad, PK_N+1 stick.
+static CGFloat pk_btn_scale[PK_N], pk_dpad_scale = 1, pk_stick_scale = 1;
+static CGFloat pk_opacity = 1;
+static int pk_sel = -1;
 static BOOL pk_layout_loaded, pk_editing;
 static CAShapeLayer *pk_panel, *pk_slider_track, *pk_slider_knob;
-static CATextLayer *pk_panel_lab, *pk_done_lab, *pk_reset_lab;
+static CAShapeLayer *pk_light_track, *pk_light_knob, *pk_all_bg;
+static CATextLayer *pk_panel_lab, *pk_done_lab, *pk_reset_lab, *pk_all_lab;
 static CAShapeLayer *pk_done_bg, *pk_reset_bg;
 static int pk_menu_gen;
 
@@ -88,11 +95,16 @@ static int pk_menu_gen;
     for (int i = 0; i < 4; i++) pk_dpad[i] = shape(_controls);
     pk_panel = shape(_controls); pk_done_bg = shape(_controls); pk_reset_bg = shape(_controls);
     pk_slider_track = shape(_controls); pk_slider_knob = shape(_controls);
-    pk_panel_lab = label(pk_panel, @"EDIT CONTROLS - drag buttons, slider = size");
+    pk_light_track = shape(_controls); pk_light_knob = shape(_controls);
+    pk_all_bg = shape(_controls);
+    for (int i = 0; i < PK_N; i++) if (!pk_btn_scale[i]) pk_btn_scale[i] = 1;
+    pk_panel_lab = label(pk_panel, @"EDIT CONTROLS");
     pk_done_lab = label(pk_done_bg, @"DONE");
     pk_reset_lab = label(pk_reset_bg, @"RESET");
-    pk_panel.hidden = pk_done_bg.hidden = pk_reset_bg.hidden = YES;
+    pk_all_lab = label(pk_all_bg, @"ALL");
+    pk_panel.hidden = pk_done_bg.hidden = pk_reset_bg.hidden = pk_all_bg.hidden = YES;
     pk_slider_track.hidden = pk_slider_knob.hidden = YES;
+    pk_light_track.hidden = pk_light_knob.hidden = YES;
 }
 - (NSString *)pkLayoutPath {
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -107,6 +119,15 @@ static int pk_menu_gen;
         NSArray<NSString *> *f = [line componentsSeparatedByString:@" "];
         if (f.count == 2 && [f[0] isEqualToString:@"scale"])
             pk_scale = fmin(1.5, fmax(0.7, f[1].doubleValue));
+        else if (f.count == 2 && [f[0] isEqualToString:@"opacity"])
+            pk_opacity = fmin(1, fmax(0.15, f[1].doubleValue));
+        else if (f.count == 3 && [f[0] isEqualToString:@"size"]) {
+            CGFloat v = fmin(1.8, fmax(0.5, f[2].doubleValue));
+            if ([f[1] isEqualToString:@"dpad"]) pk_dpad_scale = v;
+            else if ([f[1] isEqualToString:@"stick"]) pk_stick_scale = v;
+            else for (int i = 0; i < PK_N; i++)
+                if ([f[1] isEqualToString:pk_name[i]]) pk_btn_scale[i] = v;
+        }
         else if (f.count == 3) {
             CGFloat dx = fmin(320, fmax(-320, f[1].doubleValue));
             CGFloat dy = fmin(320, fmax(-320, f[2].doubleValue));
@@ -116,16 +137,20 @@ static int pk_menu_gen;
                 if ([f[0] isEqualToString:pk_name[i]]) { pk_off[i][0] = dx; pk_off[i][1] = dy; }
         }
     }
-    LOG("[peak-touch] layout loaded scale=%.2f peak-touch-edit", pk_scale);
+    LOG("[peak-touch] layout loaded scale=%.2f opacity=%.2f peak-touch-edit peak-touch-v2", pk_scale, pk_opacity);
 }
 - (void)pkSaveLayout {
-    NSMutableString *b = [NSMutableString stringWithFormat:@"peak-touch-layout v1\nscale %.3f\n", pk_scale];
-    for (int i = 0; i < PK_N; i++)
+    NSMutableString *b = [NSMutableString stringWithFormat:
+        @"peak-touch-layout v2\nscale %.3f\nopacity %.3f\n", pk_scale, pk_opacity];
+    for (int i = 0; i < PK_N; i++) {
         [b appendFormat:@"%@ %.1f %.1f\n", pk_name[i], pk_off[i][0], pk_off[i][1]];
-    [b appendFormat:@"dpad %.1f %.1f\nstick %.1f %.1f\n",
-        pk_dpad_off[0], pk_dpad_off[1], pk_stick_off[0], pk_stick_off[1]];
+        [b appendFormat:@"size %@ %.3f\n", pk_name[i], pk_btn_scale[i] ? pk_btn_scale[i] : 1];
+    }
+    [b appendFormat:@"dpad %.1f %.1f\nstick %.1f %.1f\nsize dpad %.3f\nsize stick %.3f\n",
+        pk_dpad_off[0], pk_dpad_off[1], pk_stick_off[0], pk_stick_off[1],
+        pk_dpad_scale, pk_stick_scale];
     BOOL ok = [b writeToFile:[self pkLayoutPath] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    LOG("[peak-touch] layout saved ok=%d scale=%.2f", ok, pk_scale);
+    LOG("[peak-touch] layout saved ok=%d scale=%.2f opacity=%.2f peak-touch-v2", ok, pk_scale, pk_opacity);
 }
 - (CGPoint)pkClamp:(CGPoint)c radius:(CGFloat)r {
     CGRect b = self.bounds;
@@ -161,7 +186,7 @@ static int pk_menu_gen;
 }
 - (CGFloat)pkRadius:(int)i {
     [self pkLoadLayout];
-    CGFloat u = self.u * pk_scale;
+    CGFloat u = self.u * pk_scale * (pk_btn_scale[i] ? pk_btn_scale[i] : 1);
     switch (i) {
         case PK_JUMP: return 40 * u;
         case PK_ATK: return 36 * u;
@@ -177,7 +202,7 @@ static int pk_menu_gen;
                                      CGRectGetMaxY(s) + (-222 + pk_dpad_off[1]) * u)
                   radius:[self pkDpadR]];
 }
-- (CGFloat)pkDpadR { [self pkLoadLayout]; return 36 * self.u * pk_scale; }
+- (CGFloat)pkDpadR { [self pkLoadLayout]; return 36 * self.u * pk_scale * pk_dpad_scale; }
 - (CGPoint)pkStickHome {
     [self pkLoadLayout];
     CGRect s = self.corner; CGFloat u = self.u;
@@ -185,7 +210,7 @@ static int pk_menu_gen;
                                      CGRectGetMaxY(s) + (-78 + pk_stick_off[1]) * u)
                   radius:[self pkStickR]];
 }
-- (CGFloat)pkStickR { [self pkLoadLayout]; return 54 * self.u * pk_scale; }
+- (CGFloat)pkStickR { [self pkLoadLayout]; return 54 * self.u * pk_scale * pk_stick_scale; }
 static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL);
 }
@@ -207,7 +232,7 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         CGPoint c = [self pkCenter:i]; CGFloat r = [self pkRadius:i];
         CGPathRef p = pkCircle(c, r);
         pk_key[i].path = p; pk_key[i].shadowPath = p; CGPathRelease(p);
-        [self pkPlaceLabel:pk_lab[i] center:c size:(r > 28 * u ? 15 : 12) * u];
+        [self pkPlaceLabel:pk_lab[i] center:c size:(r > 28 * u ? 15 : 12) * u * (pk_btn_scale[i] ? pk_btn_scale[i] : 1)];
     }
     // Small D-pad: four arm wedges around its centre.
     CGPoint dc = [self pkDpadCenter]; CGFloat dr = [self pkDpadR];
@@ -220,23 +245,39 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     CGPoint home = pk_stick_active ? pk_stick_origin : [self pkStickHome];
     CGPathRef rp = pkCircle(home, [self pkStickR]);
     pk_ring.path = rp; pk_ring.shadowPath = rp; CGPathRelease(rp);
-    CGFloat k = 26 * u;
+    CGFloat k = 26 * u * pk_scale * pk_stick_scale;
     pk_knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
     CGPathRef kp = pkCircle(CGPointMake(k, k), k);
     pk_knob.path = kp; pk_knob.shadowPath = kp; CGPathRelease(kp);
-    pk_panel.hidden = pk_done_bg.hidden = pk_reset_bg.hidden = !pk_editing;
+    pk_panel.hidden = pk_done_bg.hidden = pk_reset_bg.hidden = pk_all_bg.hidden = !pk_editing;
     pk_slider_track.hidden = pk_slider_knob.hidden = !pk_editing;
+    pk_light_track.hidden = pk_light_knob.hidden = !pk_editing;
     if (pk_editing) {
         CGRect pr = [self pkPanelRect];
         CGPathRef pp = CGPathCreateWithRoundedRect(pr, 14 * u, 14 * u, NULL);
         pk_panel.path = pp; pk_panel.shadowPath = pp; CGPathRelease(pp);
+        NSString *selName = pk_sel < 0 ? @"ALL" : pk_sel < PK_N ? pk_name[pk_sel]
+                            : pk_sel == PK_N ? @"DPAD" : @"STICK";
+        CGFloat selVal = pk_sel < 0 ? pk_scale : pk_sel < PK_N
+            ? (pk_btn_scale[pk_sel] ? pk_btn_scale[pk_sel] : 1)
+            : pk_sel == PK_N ? pk_dpad_scale : pk_stick_scale;
+        pk_panel_lab.string = [NSString stringWithFormat:
+            @"EDIT tap=select drag=move SIZE:%@ %.2f LIGHT %d%%",
+            selName, selVal, (int)lrint(pk_opacity * 100)];
         [self pkPlaceLabel:pk_panel_lab center:CGPointMake(CGRectGetMidX(pr), pr.origin.y + 18 * u) size:13 * u];
         CGRect tr = [self pkSliderRect];
         CGPathRef tp = CGPathCreateWithRoundedRect(tr, 4 * u, 4 * u, NULL);
         pk_slider_track.path = tp; pk_slider_track.shadowPath = tp; CGPathRelease(tp);
-        CGFloat kx = tr.origin.x + (pk_scale - 0.7) / 0.8 * tr.size.width;
+        CGFloat lo = pk_sel < 0 ? 0.7 : 0.5, hi = pk_sel < 0 ? 1.5 : 1.8;
+        CGFloat kx = tr.origin.x + (selVal - lo) / (hi - lo) * tr.size.width;
         CGPathRef kp2 = pkCircle(CGPointMake(kx, CGRectGetMidY(tr)), 13 * u);
         pk_slider_knob.path = kp2; pk_slider_knob.shadowPath = kp2; CGPathRelease(kp2);
+        CGRect lr = [self pkLightRect];
+        CGPathRef lp = CGPathCreateWithRoundedRect(lr, 4 * u, 4 * u, NULL);
+        pk_light_track.path = lp; pk_light_track.shadowPath = lp; CGPathRelease(lp);
+        CGFloat lx = lr.origin.x + (pk_opacity - 0.15) / 0.85 * lr.size.width;
+        CGPathRef lk = pkCircle(CGPointMake(lx, CGRectGetMidY(lr)), 13 * u);
+        pk_light_knob.path = lk; pk_light_knob.shadowPath = lk; CGPathRelease(lk);
         CGRect dr = [self pkDoneRect], rr = [self pkResetRect];
         CGPathRef dp = CGPathCreateWithRoundedRect(dr, 10 * u, 10 * u, NULL);
         pk_done_bg.path = dp; pk_done_bg.shadowPath = dp; CGPathRelease(dp);
@@ -244,25 +285,37 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         pk_reset_bg.path = rp2; pk_reset_bg.shadowPath = rp2; CGPathRelease(rp2);
         [self pkPlaceLabel:pk_done_lab center:CGPointMake(CGRectGetMidX(dr), CGRectGetMidY(dr)) size:14 * u];
         [self pkPlaceLabel:pk_reset_lab center:CGPointMake(CGRectGetMidX(rr), CGRectGetMidY(rr)) size:14 * u];
+        CGRect ar = [self pkAllRect];
+        CGPathRef ap = CGPathCreateWithRoundedRect(ar, 10 * u, 10 * u, NULL);
+        pk_all_bg.path = ap; pk_all_bg.shadowPath = ap; CGPathRelease(ap);
+        [self pkPlaceLabel:pk_all_lab center:CGPointMake(CGRectGetMidX(ar), CGRectGetMidY(ar)) size:14 * u];
     }
     [CATransaction commit];
     [self peakRefresh];
 }
 - (CGRect)pkPanelRect {
     CGFloat u = self.u, w = fmin(self.bounds.size.width * 0.62, 560 * u);
-    return CGRectMake((self.bounds.size.width - w) / 2, CGRectGetMinY(self.safe) + 6 * u, w, 104 * u);
+    return CGRectMake((self.bounds.size.width - w) / 2, CGRectGetMinY(self.safe) + 6 * u, w, 152 * u);
 }
 - (CGRect)pkSliderRect {
     CGRect pr = [self pkPanelRect]; CGFloat u = self.u;
     return CGRectMake(pr.origin.x + 24 * u, pr.origin.y + 42 * u, pr.size.width - 48 * u, 8 * u);
 }
+- (CGRect)pkLightRect {
+    CGRect pr = [self pkPanelRect]; CGFloat u = self.u;
+    return CGRectMake(pr.origin.x + 24 * u, pr.origin.y + 76 * u, pr.size.width - 48 * u, 8 * u);
+}
 - (CGRect)pkDoneRect {
     CGRect pr = [self pkPanelRect]; CGFloat u = self.u;
-    return CGRectMake(CGRectGetMaxX(pr) - 116 * u, pr.origin.y + 62 * u, 92 * u, 34 * u);
+    return CGRectMake(CGRectGetMaxX(pr) - 116 * u, pr.origin.y + 104 * u, 92 * u, 34 * u);
 }
 - (CGRect)pkResetRect {
     CGRect pr = [self pkPanelRect]; CGFloat u = self.u;
-    return CGRectMake(pr.origin.x + 24 * u, pr.origin.y + 62 * u, 92 * u, 34 * u);
+    return CGRectMake(pr.origin.x + 24 * u, pr.origin.y + 104 * u, 92 * u, 34 * u);
+}
+- (CGRect)pkAllRect {
+    CGRect pr = [self pkPanelRect]; CGFloat u = self.u;
+    return CGRectMake(CGRectGetMidX(pr) - 46 * u, pr.origin.y + 104 * u, 92 * u, 34 * u);
 }
 - (void)peakRefresh {
     if (!pk_layers_ready) return;
@@ -271,11 +324,19 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         BOOL on = pk_editing || ((pk_btn_bits >> pk_bit[i]) & 1);
         pk_key[i].fillColor = (on ? k_on : k_idle).CGColor;
         pk_lab[i].foregroundColor = (on ? k_textOn : k_text).CGColor;
+        pk_key[i].opacity = pk_lab[i].opacity = pk_opacity;
+        BOOL sel = pk_editing && pk_sel == i;
+        pk_key[i].strokeColor = sel ? [UIColor whiteColor].CGColor : NULL;
+        pk_key[i].lineWidth = sel ? 3 : 0;
     }
     static const int db[4] = {B_UP, B_RIGHT, B_DOWN, B_LEFT};
     for (int i = 0; i < 4; i++) {
         BOOL on = (pk_dpad_bits >> db[i]) & 1;
         pk_dpad[i].fillColor = (on ? k_on : k_idle).CGColor;
+        pk_dpad[i].opacity = pk_opacity;
+        BOOL sel = pk_editing && pk_sel == PK_N;
+        pk_dpad[i].strokeColor = sel ? [UIColor whiteColor].CGColor : NULL;
+        pk_dpad[i].lineWidth = sel ? 3 : 0;
     }
     CGPoint home = pk_stick_active ? pk_stick_origin : [self pkStickHome];
     CGPoint o = CGPointZero;
@@ -286,6 +347,10 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     }
     pk_knob.position = CGPointMake(home.x + o.x, home.y + o.y);
     pk_knob.fillColor = (pk_stick_active ? k_on : k_idle).CGColor;
+    pk_ring.opacity = pk_knob.opacity = pk_opacity;
+    BOOL ssel = pk_editing && pk_sel == PK_N + 1;
+    pk_ring.strokeColor = ssel ? [UIColor whiteColor].CGColor : NULL;
+    pk_ring.lineWidth = ssel ? 3 : 0;
     pk_ring.hidden = pk_knob.hidden = NO;
     [CATransaction commit];
 }
@@ -394,27 +459,37 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         CGPoint p = [t locationInView:self];
         if (pk_editing) {
             if (CGRectContainsPoint(CGRectInset([self pkDoneRect], -8, -8), p)) { [self pkSetEditing:NO]; continue; }
+            if (CGRectContainsPoint(CGRectInset([self pkAllRect], -8, -8), p)) {
+                pk_sel = -1; [self peakLayout]; continue;
+            }
             if (CGRectContainsPoint(CGRectInset([self pkResetRect], -8, -8), p)) {
                 memset(pk_off, 0, sizeof pk_off);
                 pk_dpad_off[0] = pk_dpad_off[1] = pk_stick_off[0] = pk_stick_off[1] = 0;
-                pk_scale = 1;
+                pk_scale = 1; pk_opacity = 1; pk_sel = -1;
+                for (int i = 0; i < PK_N; i++) pk_btn_scale[i] = 1;
+                pk_dpad_scale = pk_stick_scale = 1;
                 [[NSFileManager defaultManager] removeItemAtPath:[self pkLayoutPath] error:nil];
                 LOG("[peak-touch] layout reset to default");
                 [self peakLayout];
                 continue;
             }
-            if (CGRectContainsPoint(CGRectInset([self pkSliderRect], -14, -22), p)) {
+            if (CGRectContainsPoint(CGRectInset([self pkSliderRect], -14, -18), p)) {
                 [_owner setObject:@(PK_C_SLIDER) forKey:t];
                 [self pkSliderTo:p];
                 continue;
             }
+            if (CGRectContainsPoint(CGRectInset([self pkLightRect], -14, -18), p)) {
+                [_owner setObject:@(PK_C_LIGHT) forKey:t];
+                [self pkLightTo:p];
+                continue;
+            }
             int hit = [self pkButtonAt:p];
-            if (hit >= 0) { [_owner setObject:@(PK_C_EDIT | (uint64_t)hit << 8) forKey:t]; continue; }
+            if (hit >= 0) { pk_sel = hit; [_owner setObject:@(PK_C_EDIT | (uint64_t)hit << 8) forKey:t]; [self peakLayout]; continue; }
             if (dist(p, [self pkDpadCenter]) <= [self pkDpadR] * 1.3) {
-                [_owner setObject:@(PK_C_EDIT | (uint64_t)PK_N << 8) forKey:t]; continue;
+                pk_sel = PK_N; [_owner setObject:@(PK_C_EDIT | (uint64_t)PK_N << 8) forKey:t]; [self peakLayout]; continue;
             }
             if (dist(p, [self pkStickHome]) <= [self pkStickR] * 1.3) {
-                [_owner setObject:@(PK_C_EDIT | (uint64_t)(PK_N + 1) << 8) forKey:t]; continue;
+                pk_sel = PK_N + 1; [_owner setObject:@(PK_C_EDIT | (uint64_t)(PK_N + 1) << 8) forKey:t]; [self peakLayout]; continue;
             }
             continue;
         }
@@ -453,7 +528,19 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
 - (void)pkSliderTo:(CGPoint)p {
     CGRect tr = [self pkSliderRect];
     CGFloat f = fmin(1, fmax(0, (p.x - tr.origin.x) / tr.size.width));
-    pk_scale = 0.7 + f * 0.8;
+    if (pk_sel < 0) pk_scale = 0.7 + f * 0.8;
+    else {
+        CGFloat v = 0.5 + f * 1.3;
+        if (pk_sel < PK_N) pk_btn_scale[pk_sel] = v;
+        else if (pk_sel == PK_N) pk_dpad_scale = v;
+        else pk_stick_scale = v;
+    }
+    [self peakLayout];
+}
+- (void)pkLightTo:(CGPoint)p {
+    CGRect tr = [self pkLightRect];
+    CGFloat f = fmin(1, fmax(0, (p.x - tr.origin.x) / tr.size.width));
+    pk_opacity = 0.15 + f * 0.85;
     [self peakLayout];
 }
 - (void)peakTouchesMoved:(NSSet<UITouch *> *)ts {
@@ -462,6 +549,7 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
         if (c == PK_C_STICK) pk_stick_now = p;
         else if (c == PK_C_SLIDER) [self pkSliderTo:p];
+        else if (c == PK_C_LIGHT) [self pkLightTo:p];
         else if (c == PK_C_EDIT) {
             int idx = (int)(v >> 8); CGFloat u = self.u;
             if (idx < PK_N) {
@@ -489,7 +577,7 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         int c = (int)(v & 0xff);
         if (c == PK_C_STICK) { pk_stick_active = NO; [self pkInputLog:"stick end"]; }
         if (c == PK_C_BTN) pk_menu_gen++;
-        if (c == PK_C_EDIT || c == PK_C_SLIDER) [self pkSaveLayout];
+        if (c == PK_C_EDIT || c == PK_C_SLIDER || c == PK_C_LIGHT) [self pkSaveLayout];
 
         [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t];
     }
