@@ -239,7 +239,7 @@ jobs:
                     b'guest memory: anonymous', b'F_PUNCHHOLE',
                     b'flush-unlocked', b'flush_ms=',
                     b'peak-touch-edit', b'peak_touch_layout.txt', b'EDIT CONTROLS',
-                    b'peak-touch-v2', b'b1-layout', b'[peak-plateau]', b'plateau_trims=', b'plateau_evict=', b'DM_PEAK_PLATEAU',
+                    b'peak-touch-v2', b'b1-layout', b'b1-icons', b'[peak-plateau]', b'plateau_trims=', b'plateau_evict=', b'DM_PEAK_PLATEAU',
                     b'[texcache] capture registered', b'capture_manifest_hit=',
                     b'storage-check-after-archive-load', b'building-skipped-storage-complete',
                     b'checkpoint-never-truncated',

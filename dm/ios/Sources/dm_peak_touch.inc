@@ -29,8 +29,9 @@ volatile uint64_t dm_peak_input_samples, dm_peak_input_presses, dm_peak_cam_drag
 __attribute__((weak)) extern void dm_peak_crumb(const char *, ...);
 
 static CAShapeLayer *pk_key[PK_N], *pk_lab_bg;
+static CAShapeLayer *pk_icon[PK_N];
 static CATextLayer *pk_lab[PK_N];
-static CAShapeLayer *pk_ring, *pk_knob, *pk_dpad[4];
+static CAShapeLayer *pk_ring, *pk_knob, *pk_dpad[4], *pk_dpad_icon[4];
 static BOOL pk_layers_ready;
 static CGPoint pk_stick_origin, pk_stick_now, pk_cam_last;
 static BOOL pk_stick_active, pk_cam_active;
@@ -90,9 +91,13 @@ static int pk_menu_gen;
     pk_knob = shape(_controls);
     for (int i = 0; i < PK_N; i++) {
         pk_key[i] = shape(_controls);
+        pk_icon[i] = shape(_controls);
+        pk_icon[i].fillColor = NULL;
+        pk_icon[i].lineCap = kCALineCapRound; pk_icon[i].lineJoin = kCALineJoinRound;
         pk_lab[i] = label(pk_key[i], pk_name[i]);
+        if (i != PK_MENU) pk_lab[i].hidden = YES;  // B1 icons, no names
     }
-    for (int i = 0; i < 4; i++) pk_dpad[i] = shape(_controls);
+    for (int i = 0; i < 4; i++) { pk_dpad[i] = shape(_controls); pk_dpad_icon[i] = shape(_controls); }
     pk_panel = shape(_controls); pk_done_bg = shape(_controls); pk_reset_bg = shape(_controls);
     pk_slider_track = shape(_controls); pk_slider_knob = shape(_controls);
     pk_light_track = shape(_controls); pk_light_knob = shape(_controls);
@@ -137,7 +142,7 @@ static int pk_menu_gen;
                 if ([f[0] isEqualToString:pk_name[i]]) { pk_off[i][0] = dx; pk_off[i][1] = dy; }
         }
     }
-    LOG("[peak-touch] layout loaded scale=%.2f opacity=%.2f peak-touch-edit peak-touch-v2 b1-layout", pk_scale, pk_opacity);
+    LOG("[peak-touch] layout loaded scale=%.2f opacity=%.2f peak-touch-edit peak-touch-v2 b1-layout b1-icons", pk_scale, pk_opacity);
 }
 - (void)pkSaveLayout {
     NSMutableString *b = [NSMutableString stringWithFormat:
@@ -231,6 +236,74 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     t.frame = CGRectMake(c.x - w / 2, c.y - h / 2, w, h);
     CFRelease(f);
 }
+
+// B1-style drawn icons (gold vector, no extracted assets, no names
+// except MENU): sword=ATK arrow=JUMP plus=HEAL door=USE bag=OK
+// map=Minus hands=L shield=ZL swirl=R dash-figure=ZR.
+static void pkSeg(CGMutablePathRef p, CGPoint c, CGFloat r, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2) {
+    CGPathMoveToPoint(p, NULL, c.x + x1 * r, c.y + y1 * r);
+    CGPathAddLineToPoint(p, NULL, c.x + x2 * r, c.y + y2 * r);
+}
+static void pkPoly(CGMutablePathRef p, CGPoint c, CGFloat r, const CGFloat *xy, int n) {
+    CGPathMoveToPoint(p, NULL, c.x + xy[0] * r, c.y + xy[1] * r);
+    for (int i = 1; i < n; i++) CGPathAddLineToPoint(p, NULL, c.x + xy[2*i] * r, c.y + xy[2*i+1] * r);
+    CGPathCloseSubpath(p);
+}
+static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
+    CGFloat r = rad * 0.72;
+    CGMutablePathRef p = CGPathCreateMutable();
+    switch (i) {
+    case PK_ATK: { static const CGFloat b[] = {-0.15,0.35, 0.42,-0.72, 0.72,-0.72, -0.02,0.48};
+        pkPoly(p, c, r, b, 4); pkSeg(p,c,r,-0.48,0.18,0.18,0.72);
+        pkSeg(p,c,r,-0.18,0.48,-0.58,0.82);
+        CGPathAddEllipseInRect(p, NULL, CGRectMake(c.x-0.72*r, c.y+0.68*r, 0.24*r, 0.24*r)); break; }
+    case PK_JUMP: { static const CGFloat b[] = {0,-0.85, 0.55,-0.15, 0.22,-0.15, 0.22,0.75, -0.22,0.75, -0.22,-0.15, -0.55,-0.15};
+        pkPoly(p, c, r, b, 7); break; }
+    case PK_HEAL: { static const CGFloat b[] = {-0.18,-0.75, 0.18,-0.75, 0.18,-0.18, 0.75,-0.18, 0.75,0.18, 0.18,0.18, 0.18,0.75, -0.18,0.75, -0.18,0.18, -0.75,0.18, -0.75,-0.18, -0.18,-0.18};
+        pkPoly(p, c, r, b, 12); break; }
+    case PK_USE:
+        CGPathAddArc(p, NULL, c.x, c.y - 0.35*r, 0.5*r, M_PI, 0, NO);
+        pkSeg(p,c,r,-0.5,-0.35,-0.5,0.78); pkSeg(p,c,r,0.5,-0.35,0.5,0.78);
+        pkSeg(p,c,r,-0.65,0.78,0.65,0.78);
+        CGPathAddEllipseInRect(p, NULL, CGRectMake(c.x+0.18*r, c.y+0.05*r, 0.16*r, 0.16*r)); break;
+    case PK_OK: { static const CGFloat b[] = {-0.55,-0.25, 0.55,-0.25, 0.68,0.75, -0.68,0.75};
+        pkPoly(p, c, r, b, 4);
+        CGPathAddArc(p, NULL, c.x, c.y - 0.25*r, 0.35*r, M_PI, 0, NO);
+        pkSeg(p,c,r,-0.6,0.12,0.6,0.12);
+        CGPathAddRect(p, NULL, CGRectMake(c.x-0.14*r, c.y-0.02*r, 0.28*r, 0.3*r)); break; }
+    case PK_MINUS: { static const CGFloat b[] = {-0.8,-0.55, -0.27,-0.75, 0.27,-0.55, 0.8,-0.75, 0.8,0.6, 0.27,0.8, -0.27,0.6, -0.8,0.8};
+        pkPoly(p, c, r, b, 8); pkSeg(p,c,r,-0.27,-0.75,-0.27,0.6); pkSeg(p,c,r,0.27,-0.55,0.27,0.8);
+        CGPathAddEllipseInRect(p, NULL, CGRectMake(c.x-0.6*r, c.y+0.2*r, 0.1*r, 0.1*r));
+        CGPathAddEllipseInRect(p, NULL, CGRectMake(c.x+0.4*r, c.y+0.25*r, 0.1*r, 0.1*r)); break; }
+    case PK_L:
+        for (int m = -1; m <= 1; m += 2) {
+            CGPathMoveToPoint(p, NULL, c.x + m*0.08*r, c.y - 0.8*r);
+            CGPathAddLineToPoint(p, NULL, c.x + m*0.42*r, c.y - 0.45*r);
+            CGPathAddLineToPoint(p, NULL, c.x + m*0.5*r, c.y + 0.25*r);
+            CGPathAddLineToPoint(p, NULL, c.x + m*0.25*r, c.y + 0.8*r);
+            CGPathAddLineToPoint(p, NULL, c.x + m*0.05*r, c.y + 0.55*r);
+            for (int k = 0; k < 3; k++)
+                pkSeg(p,c,r, m*(0.16+k*0.11), -0.55+k*0.08, m*(0.2+k*0.1), 0.05);
+        } break;
+    case PK_ZL: { static const CGFloat b[] = {0,-0.8, 0.62,-0.58, 0.62,0.05, 0.35,0.58, 0,0.85, -0.35,0.58, -0.62,0.05, -0.62,-0.58};
+        pkPoly(p, c, r, b, 8); pkSeg(p,c,r,0,-0.65,0,0.68); pkSeg(p,c,r,-0.45,-0.25,0.45,-0.25); break; }
+    case PK_R:
+        for (int k = 0; k <= 90; k++) {
+            double t = k / 90.0 * M_PI * 4.2, rr = r * (0.08 + 0.75 * k / 90.0);
+            CGPoint q = CGPointMake(c.x + cos(t) * rr, c.y + sin(t) * rr);
+            if (!k) CGPathMoveToPoint(p, NULL, q.x, q.y); else CGPathAddLineToPoint(p, NULL, q.x, q.y);
+        } break;
+    case PK_ZR:
+        CGPathAddEllipseInRect(p, NULL, CGRectMake(c.x+0.25*r, c.y-0.85*r, 0.4*r, 0.4*r));
+        pkSeg(p,c,r,0.35,-0.4,0.05,0.05); pkSeg(p,c,r,0.05,0.05,0.45,0.35); pkSeg(p,c,r,0.45,0.35,0.75,0.75);
+        pkSeg(p,c,r,0.05,0.05,-0.35,0.3); pkSeg(p,c,r,-0.35,0.3,-0.7,0.15);
+        pkSeg(p,c,r,0.2,-0.2,0.65,-0.05); pkSeg(p,c,r,0.2,-0.2,-0.25,0);
+        pkSeg(p,c,r,-0.9,-0.45,-0.55,-0.45); pkSeg(p,c,r,-0.9,-0.05,-0.55,-0.05); pkSeg(p,c,r,-0.9,0.35,-0.55,0.35);
+        break;
+    default: break;
+    }
+    return p;
+}
 - (void)peakLayout {
     UIWindowScene *ws = self.window.windowScene;
     if (ws) atomic_store(&g_iface_orient, (int)ws.effectiveGeometry.interfaceOrientation);
@@ -242,6 +315,10 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         CGPoint c = [self pkCenter:i]; CGFloat r = [self pkRadius:i];
         CGPathRef p = pkCircle(c, r);
         pk_key[i].path = p; pk_key[i].shadowPath = p; CGPathRelease(p);
+        CGPathRef ip = pkIconPath(i, c, r);
+        pk_icon[i].path = ip; CGPathRelease(ip);
+        pk_icon[i].lineWidth = fmax(1.2, r * 0.085);
+        pk_icon[i].hidden = (i == PK_MENU);
         [self pkPlaceLabel:pk_lab[i] center:c size:(r > 28 * u ? 15 : 12) * u * (pk_btn_scale[i] ? pk_btn_scale[i] : 1)];
     }
     // Small D-pad: four arm wedges around its centre.
@@ -251,6 +328,15 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         CGPoint c = CGPointMake(dc.x + dx_[i] * dr * 0.62, dc.y + dy_[i] * dr * 0.62);
         CGPathRef p = pkCircle(c, dr * 0.42);
         pk_dpad[i].path = p; pk_dpad[i].shadowPath = p; CGPathRelease(p);
+        CGFloat ar = dr * 0.42;
+        CGMutablePathRef ap = CGPathCreateMutable();
+        CGPathMoveToPoint(ap, NULL, c.x + dx_[i] * ar * 0.55, c.y + dy_[i] * ar * 0.55);
+        CGPathAddLineToPoint(ap, NULL, c.x - dy_[i] * ar * 0.4 - dx_[i] * ar * 0.3, c.y + dx_[i] * ar * 0.4 - dy_[i] * ar * 0.3);
+        CGPathAddLineToPoint(ap, NULL, c.x + dy_[i] * ar * 0.4 - dx_[i] * ar * 0.3, c.y - dx_[i] * ar * 0.4 - dy_[i] * ar * 0.3);
+        CGPathCloseSubpath(ap);
+        pk_dpad_icon[i].path = ap; CGPathRelease(ap);
+        pk_dpad_icon[i].fillColor = [UIColor colorWithRed:0.91 green:0.75 blue:0.41 alpha:0.9].CGColor;
+        pk_dpad_icon[i].strokeColor = NULL; pk_dpad_icon[i].opacity = pk_opacity;
     }
     CGPoint home = pk_stick_active ? pk_stick_origin : [self pkStickHome];
     CGPathRef rp = pkCircle(home, [self pkStickR]);
@@ -334,7 +420,8 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
         BOOL on = pk_editing || ((pk_btn_bits >> pk_bit[i]) & 1);
         pk_key[i].fillColor = [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:on ? 0.38 : 0.10].CGColor;
         pk_lab[i].foregroundColor = [UIColor colorWithRed:0.92 green:0.70 blue:0.45 alpha:1].CGColor;
-        pk_key[i].opacity = pk_lab[i].opacity = pk_opacity;
+        pk_key[i].opacity = pk_lab[i].opacity = pk_icon[i].opacity = pk_opacity;
+        pk_icon[i].strokeColor = [UIColor colorWithRed:0.91 green:0.75 blue:0.41 alpha:on ? 1 : 0.9].CGColor;
         BOOL sel = pk_editing && pk_sel == i;
         pk_key[i].strokeColor = sel ? [UIColor whiteColor].CGColor
             : [UIColor colorWithRed:0.85 green:0.62 blue:0.35 alpha:0.9].CGColor;
@@ -372,8 +459,8 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     _ring.hidden = _knob.hidden = _swap.hidden = YES;
     _run.hidden = _aim.hidden = _throw.hidden = YES;
     _gas.hidden = _brake.hidden = YES;
-    for (int i = 0; i < PK_N; i++) pk_key[i].hidden = NO;
-    for (int i = 0; i < 4; i++) pk_dpad[i].hidden = NO;
+    for (int i = 0; i < PK_N; i++) { pk_key[i].hidden = NO; pk_icon[i].hidden = (i == PK_MENU); }
+    for (int i = 0; i < 4; i++) { pk_dpad[i].hidden = NO; pk_dpad_icon[i].hidden = NO; }
     [CATransaction commit];
     [self setNeedsLayout];
 }
