@@ -637,14 +637,14 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
         int hit = [self pkButtonAt:p];
         if (hit >= 0) {
             [_owner setObject:@(PK_C_BTN | (uint64_t)pk_bit[hit] << 8) forKey:t];
-            if (hit == PK_MENU) {   // long-press MENU = settings: open the touch editor
+            if (hit == PK_MINUS) {   // long-press map icon: open the touch editor (edit-trigger-map)
                 int gen = ++pk_menu_gen;
                 __weak typeof(self) weak = self;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     typeof(self) self = weak;
                     if (self && gen == pk_menu_gen && !pk_editing &&
-                        [_owner objectForKey:t]) [self pkSetEditing:YES];
+                        [_owner objectForKey:t]) { LOG("[peak-touch] edit-trigger-map"); [self pkSetEditing:YES]; }
                 });
             }
             continue;
