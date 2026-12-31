@@ -172,7 +172,9 @@ static int dm_guest_files_map_range(size_t chunk, int n, struct statfs *fs,
     if (ok) {
         double avail = (double)fs->f_bavail * fs->f_bsize;
         *free_gb = avail / G;
-        if (avail < G) { snprintf(why, nwhy, "%.1f GB free on their disk, under the 1.0 GB gate", avail / G); ok = 0; }
+        double gate_gb = getenv("DM_GUEST_FILE_MIN_FREE_GB") ? atof(getenv("DM_GUEST_FILE_MIN_FREE_GB")) : 1.0;
+        if (gate_gb < 0) gate_gb = 1.0;
+        if (avail < gate_gb * G) { snprintf(why, nwhy, "%.1f GB free on their disk, under the %.1f GB gate", avail / G, gate_gb); ok = 0; }
     }
     for (int k = 0; ok && k < n; k++) {
         size_t sz = k == n - 1 ? g_reserve - (size_t)k * chunk : chunk;

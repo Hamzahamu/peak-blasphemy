@@ -291,8 +291,15 @@ static void dm_bake_run(void) {
         if (c.count >= 2) { [seen_pairs addObject:line]; [pairs addObject:@[c[0], c[1]]]; }
     }
     uint32_t tex_rows = 0, warm_bundles = 0;
-    dm_texcache_warm_counts(&tex_rows, &warm_bundles);   // warm = every romfs file (1428)
-    uint32_t total = (uint32_t)(keys.count + pairs.count * 4) + tex_rows + warm_bundles;   // pairs x2 depth x2 color
+    dm_texcache_warm_counts(&tex_rows, &warm_bundles);
+    // DM_BAKE_CANONICAL=0: shader enumeration only. For titles whose
+    // shader_pairs are single-stage cover pairs (vertex-padding link
+    // proof, not a recorded PSO census), canonical baking would build
+    // pairs x4 invented descriptors; coverage then reports the pair
+    // census as missing, never built. Default on (peak behaviour).
+    const char *bc = getenv("DM_BAKE_CANONICAL");
+    int bake_canonical = !bc || strcmp(bc, "0");
+    uint32_t total = (uint32_t)(keys.count + (bake_canonical ? pairs.count * 4 : 0)) + tex_rows + warm_bundles;
     atomic_fetch_add(&g_prepare_total, total);
     if (atomic_load(&g_prepare_frontend)) atomic_store(&g_prepare_state, NVN_PREP_WORKING);
     unsigned census[7] = {0};
@@ -401,20 +408,22 @@ static void dm_bake_run(void) {
         // checkpoint; archive then loaded 8 shards. Load first.
         nvn_cache_ensure_loaded(g_dev);
         nvn_cache_status acs; nvn_cache_snapshot(&acs);
-        unsigned long s_ok = 0, p_ok = 0;
+        unsigned long s_ok = 0, p_ok = 0, s_fail = 0;
         for (NSString *it in ctxp->done_ok)
             if ([it hasPrefix:@"P:"]) p_ok++; else s_ok++;
+        for (NSString *it in ctxp->done_fail)
+            if (![it hasPrefix:@"P:"]) s_fail++;
         MLOG("[bake] storage-check-after-archive-load loaded=%d loaded_shards=%d "
              "S_ok=%lu P_ok=%lu checkpoint-never-truncated=1 whole_rebake=0",
              acs.loaded, acs.loaded_shards, s_ok, p_ok);
-        if (!acs.disabled && acs.loaded_shards >= 8 && s_ok >= 4408) {
+        if (!acs.disabled && acs.loaded_shards >= 8 && keys.count && s_ok + s_fail >= keys.count) {   // enumerated census, not a title constant
             // Archive in storage outranks a truncated checkpoint
             // (test8 file held only 6143 rows after a mid-rebuild
             // kill): all 8 shards loaded means the stored pipeline
             // set is present; quarantined/bulk missing stay listed
             // in dm_bake_missing.tsv and compile on arrival logged.
             storage_complete = 1;
-            for (NSArray<NSString *> *pair in pairs)
+            if (bake_canonical) for (NSArray<NSString *> *pair in pairs)
                 for (int v = 0; v < 4; v++)
                     [ctxp->done_ok addObject:[NSString stringWithFormat:
                         @"P:%@:%@:%d:%s", pair[0], pair[1], v / 2,
@@ -467,10 +476,10 @@ static void dm_bake_run(void) {
     for (NSArray<NSString *> *p in pairs) [cover_fs addObject:p[1]];
 
     if (storage_complete) {
-        uint32_t skip_items = (uint32_t)(keys.count + pairs.count * 4);
+        uint32_t skip_items = (uint32_t)(keys.count + (bake_canonical ? pairs.count * 4 : 0));
         atomic_fetch_add(&ctxp->skipped, skip_items);
         atomic_fetch_add(&ctxp->sh_skip, (uint32_t)keys.count);
-        atomic_fetch_add(&ctxp->can_skip, (uint32_t)(pairs.count * 4));
+        atomic_fetch_add(&ctxp->can_skip, (uint32_t)(bake_canonical ? pairs.count * 4 : 0));
         atomic_fetch_add(&ctxp->finished, skip_items);
         atomic_fetch_add(&g_prepare_done, skip_items);
         atomic_fetch_add(&g_prepare_skipped, skip_items);
@@ -548,7 +557,11 @@ static void dm_bake_run(void) {
     // descriptors (blend/vertex/attachment state at draw) are not
     // enumerable pre-draw: runtime archive misses are logged as
     // [peak-coverage] failures with identity (dm_peak_pso_miss_note).
-    {
+    if (!bake_canonical)
+        MLOG("[bake] canonical phase disabled (DM_BAKE_CANONICAL=0): %lu cover pairs enumerated, "
+             "no invented pipeline descriptors built, pair census not claimable",
+             (unsigned long)pairs.count);
+    if (bake_canonical) {
         g_pso_quiet = 1;   // canonical failures: counted, first 8 reasons logged
         NSMutableDictionary *fnz = [NSMutableDictionary dictionary];
         __block _Atomic NSUInteger next = 0;
@@ -686,23 +699,39 @@ static void dm_bake_run(void) {
             bundle_warm += tc.cat_warm_done[c];
             bundle_warm_fail += tc.cat_warm_failed[c];
         }
+        // Census is enumerated at runtime (shader_map + shader_pairs +
+        // manifests when present), never a title constant. An optional
+        // expected census from the profile env (DM_CENSUS_SHADERS /
+        // DM_CENSUS_PAIRS) is checked when set; categories with no
+        // census are reported as not-enumerated, never claimed built.
+        long census_shaders = getenv("DM_CENSUS_SHADERS") ? atol(getenv("DM_CENSUS_SHADERS")) : -1;
+        long census_pairs = getenv("DM_CENSUS_PAIRS") ? atol(getenv("DM_CENSUS_PAIRS")) : -1;
+        int census_ok = (census_shaders < 0 || census_shaders == (long)keys.count) &&
+                        (census_pairs < 0 || census_pairs == (long)pairs.count);
+        int have_manifests = tex_rows > 0 || tc.bundle_rows > 0;
         int built_complete =
-            keys.count == 4409 && pairs.count == 2177 && census[5] == 56 &&
-            tex_rows == 4211 && tc.bundle_total == 1408 && tc.bundle_rows == 1428 &&
+            census_ok &&
             atomic_load(&ctxp->sh_fail) == 0 && atomic_load(&ctxp->can_fail) == 0 &&
             atomic_load(&ctxp->compute_fail) == 0 && tc.failed == 0 &&
             tc.warm_failed == 0 && tc.hash_mismatch == 0;
-        MLOG("[peak-coverage] launch=%s gameplay_gate=held-until-verified missing_file=Documents/dm_coverage_missing.tsv missing_listed=%llu",
+        MLOG("[peak-coverage] launch=%s gameplay_gate=held-until-verified missing_file=Documents/dm_coverage_missing.tsv missing_listed=%llu census_shaders=%ld census_pairs=%ld census_ok=%d",
              tc.ckpt_complete ? "later-disk-verify" : "first-or-resume-build",
-             (unsigned long long)tc.missing_listed);
-        MLOG("[peak-coverage] category=shaders total=4409 enumerated=%lu built=%u failed=%u skipped=%u status=%s",
-             (unsigned long)keys.count, atomic_load(&ctxp->sh_ok) + atomic_load(&ctxp->sh_skip),
+             (unsigned long long)tc.missing_listed, census_shaders, census_pairs, census_ok);
+        MLOG("[peak-coverage] category=shaders total=%lu enumerated=%lu built=%u failed=%u skipped=%u status=%s",
+             (unsigned long)keys.count, (unsigned long)keys.count,
+             atomic_load(&ctxp->sh_ok) + atomic_load(&ctxp->sh_skip),
              atomic_load(&ctxp->sh_fail), atomic_load(&ctxp->invalid),
              atomic_load(&ctxp->sh_fail) ? "incomplete" : "built");
-        MLOG("[peak-coverage] category=pipelines_canonical total=8708 pairs=2177 variants=x2depth(entry,entry_z)x2color(RGBA16F,BGRA8) depth_format=Depth32Float_Stencil8 samples=1 topology=triangle blend=none built=%u failed=%u skipped_invalid=%u status=%s reason=canonical-descriptors-only-exact-runtime-PSOs-not-enumerable-before-draw",
+        MLOG("[peak-coverage] category=pipelines_canonical total=%lu pairs=%lu variants=x2depth(entry,entry_z)x2color(RGBA16F,BGRA8) depth_format=Depth32Float_Stencil8 samples=1 topology=triangle blend=none built=%u failed=%u skipped_invalid=%u status=%s reason=%s",
+             (unsigned long)(pairs.count * 4), (unsigned long)pairs.count,
              atomic_load(&ctxp->can_ok) + atomic_load(&ctxp->can_skip),
              atomic_load(&ctxp->can_fail), atomic_load(&ctxp->invalid),
-             atomic_load(&ctxp->can_fail) ? "incomplete" : "built-canonical");
+             !bake_canonical ? "no-pair-census-recorded"
+               : pairs.count == 0 ? "no-pair-census-recorded"
+               : atomic_load(&ctxp->can_fail) ? "incomplete" : "built-canonical",
+             !bake_canonical ? "cover-pairs-only-canonical-bake-disabled-all-pipelines-not-claimable"
+               : pairs.count == 0 ? "pso_pairs-empty-all-pipelines-not-claimable"
+               : "canonical-descriptors-only-exact-runtime-PSOs-not-enumerable-before-draw");
         { nvn_cache_status acs; nvn_cache_snapshot(&acs);
           MLOG("[peak-coverage] category=pipelines_archive archive_hits=%llu archive_misses=%llu bypassed=%llu added=%llu saved=%llu write_failed=%d quarantined=%llu bulk_skipped=%llu archive_missing=%llu loaded_shards=%d abi=%s disabled=%d status=%s checkpoint_kept_missing_listed=1 missing_list=Documents/dm_bake_missing.tsv",
                (unsigned long long)acs.hits, (unsigned long long)acs.misses,
@@ -718,15 +747,18 @@ static void dm_bake_run(void) {
                  : "persisted");
           MLOG("[peak-coverage] category=pipelines_runtime runtime_miss_logging=armed runtime_misses=%llu status=non-claim-exact-runtime-descriptors-not-enumerable-pre-draw any-gameplay-archive-miss-logged-as-coverage-failure-with-identity",
                (unsigned long long)atomic_load(&g_runtime_pso_miss)); }
-        MLOG("[peak-coverage] category=pipelines_compute total=56 enumerated=%u built=%u failed=%u checkpoint_skipped=%u status=%s",
-             census[5], atomic_load(&ctxp->compute_ok) + atomic_load(&ctxp->compute_skip),
+        MLOG("[peak-coverage] category=pipelines_compute total=%u enumerated=%u built=%u failed=%u checkpoint_skipped=%u status=%s",
+             census[5], census[5],
+             atomic_load(&ctxp->compute_ok) + atomic_load(&ctxp->compute_skip),
              atomic_load(&ctxp->compute_fail), atomic_load(&ctxp->compute_skip),
              atomic_load(&ctxp->compute_fail) ? "incomplete" : "built");
-        MLOG("[peak-coverage] category=pipelines_warm_seed total=229 enumerated=%u done=%u failed=%u skipped=%u status=%s reason=recorded-exact-descriptors-archive warm_failures_counted_honestly=1 warm_failures_poison_archive=0",
-             warm_seed_total, warm_seed_done, warm_seed_failed, warm_seed_skipped,
+        MLOG("[peak-coverage] category=pipelines_warm_seed total=%u enumerated=%u done=%u failed=%u skipped=%u status=%s reason=recorded-exact-descriptors-archive warm_failures_counted_honestly=1 warm_failures_poison_archive=0",
+             warm_seed_total, warm_seed_total, warm_seed_done, warm_seed_failed, warm_seed_skipped,
              warm_seed_failed ? "incomplete" : "built");
-        MLOG("[peak-coverage] category=textures total=4211 in_bundles=4158 built=%llu failed=%llu skipped=%llu "
+        if (have_manifests) {
+        MLOG("[peak-coverage] category=textures total=%llu built=%llu failed=%llu skipped=%llu "
              "(unknown=%llu no_source=%llu) resume_verified=%llu header_only=%llu hash_mismatch=%llu status=%s",
+             (unsigned long long)tex_rows,
              (unsigned long long)tex_built, (unsigned long long)tc.failed,
              (unsigned long long)tex_skip, (unsigned long long)tc.skipped_unknown,
              (unsigned long long)tc.skipped_nosource,
@@ -734,42 +766,31 @@ static void dm_bake_run(void) {
              (unsigned long long)tc.resume_header_only,
              (unsigned long long)tc.hash_mismatch,
              (tc.failed || tex_skip) ? "incomplete-listed" : "built");
-        MLOG("[peak-coverage] category=bundles total=1408 enumerated=%llu warmed=%llu failed=%llu status=warm-only-not-prebuilt reason=guest-visible-UnityFS-owned-by-Unity",
-             (unsigned long long)tc.bundle_total, (unsigned long long)bundle_warm,
+        MLOG("[peak-coverage] category=bundles total=%llu enumerated=%llu warmed=%llu failed=%llu status=warm-only-not-prebuilt",
+             (unsigned long long)tc.bundle_total, (unsigned long long)tc.bundle_total,
+             (unsigned long long)bundle_warm,
              (unsigned long long)bundle_warm_fail);
-        MLOG("[peak-coverage] category=files total=1428 enumerated=%llu warmed=%llu/%llu failed=%llu status=warm-only-not-prebuilt",
-             (unsigned long long)tc.bundle_rows, (unsigned long long)tc.warm_done,
+        MLOG("[peak-coverage] category=files total=%llu enumerated=%llu warmed=%llu/%llu failed=%llu status=warm-only-not-prebuilt",
+             (unsigned long long)tc.bundle_rows, (unsigned long long)tc.bundle_rows,
+             (unsigned long long)tc.warm_done,
              (unsigned long long)tc.warm_total, (unsigned long long)tc.warm_failed);
         for (int c = 0; c < DM_COV_NCAT; c++)
             MLOG("[peak-coverage] category=%s total=%llu warmed=%llu failed=%llu status=warm-only-not-prebuilt",
                  dm_cov_cat_name(c), (unsigned long long)tc.cat_total[c],
                  (unsigned long long)tc.cat_warm_done[c],
                  (unsigned long long)tc.cat_warm_failed[c]);
-        MLOG("[peak-coverage] category=scenes total=718 warmed=%llu failed=%llu status=warm-only-not-prebuilt reason=scene-bundle-decompression-guest-owned",
-             (unsigned long long)tc.cat_warm_done[DM_COV_SCENE],
-             (unsigned long long)tc.cat_warm_failed[DM_COV_SCENE]);
-        MLOG("[peak-coverage] category=audio_fmod_bank total=79 warmed=%llu failed=%llu status=warm-only-not-prebuilt reason=FMOD-decodes-in-guest-memory",
-             (unsigned long long)tc.cat_warm_done[DM_COV_AUDIO],
-             (unsigned long long)tc.cat_warm_failed[DM_COV_AUDIO]);
-        MLOG("[peak-coverage] category=video total=20 warmed=%llu failed=%llu status=warm-only-not-prebuilt reason=VideoToolbox-hardware-decode-on-demand",
-             (unsigned long long)tc.cat_warm_done[DM_COV_VIDEO],
-             (unsigned long long)tc.cat_warm_failed[DM_COV_VIDEO]);
-        MLOG("[peak-coverage] category=meshes total=254 built=0 status=warm-only-not-prebuilt reason=host-sees-NVN-buffers-not-meshes bundles_warmed=%llu/1408",
-             (unsigned long long)bundle_warm);
-        MLOG("[peak-coverage] category=materials total=1897 animation_clips=6862 mono_behaviours=475830 status=warm-only-not-prebuilt reason=serialized-bundle-payload-guest-owned bundles_warmed=%llu/1408",
-             (unsigned long long)bundle_warm);
-        MLOG("[peak-coverage] category=fonts total=1 warmed=%llu status=warm-only-not-prebuilt reason=font-atlas-textures-in-texture-manifest-TMP-data-in-bundles",
-             (unsigned long long)tc.cat_warm_done[DM_COV_FONT]);
-        MLOG("[peak-coverage] category=metadata_catalog total=8 warmed=%llu failed=%llu status=warm-only-not-prebuilt reason=IL2CPP-metadata-and-catalogs-read-by-guest-at-boot",
-             (unsigned long long)tc.cat_warm_done[DM_COV_METADATA],
-             (unsigned long long)tc.cat_warm_failed[DM_COV_METADATA]);
+        } else {
+        MLOG("[peak-coverage] category=textures status=not-enumerated reason=no-texture-manifest-non-Unity");
+        MLOG("[peak-coverage] category=bundles status=not-enumerated reason=no-bundle-manifest-non-Unity");
+        }
         if (built_complete && !tex_skip && !warm_seed_failed)
-            MLOG("[peak-coverage] verdict=complete built_categories=shaders,pairs_canonical,compute,warm_seed,textures warm_only_categories=bundles,scenes,audio,video,meshes,materials,fonts,metadata_catalog gate=open-proceed");
+            MLOG("[peak-coverage] verdict=enumerated-set-built pair_census=%s gate=open-proceed",
+                 bake_canonical && pairs.count ? "recorded" : "missing-not-claimable");
         else
-            MLOG("[RED] [peak-coverage] verdict=incomplete-or-warm-only built_complete=%d texture_skipped=%llu warm_seed_failed=%llu "
+            MLOG("[RED] [peak-coverage] verdict=incomplete-or-warm-only built_complete=%d census_ok=%d texture_skipped=%llu warm_seed_failed=%llu "
                  "missing_listed=%llu full_list=Documents/dm_coverage_missing.tsv bake_failures=Documents/dm_bake_checkpoint.tsv "
                  "gate=open-proceed-fallback-not-trapped DM_BAKE=0-escape",
-                 built_complete, (unsigned long long)tex_skip, warm_seed_failed,
+                 built_complete, census_ok, (unsigned long long)tex_skip, warm_seed_failed,
                  (unsigned long long)tc.missing_listed);
     }
 
@@ -1164,7 +1185,7 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                  (unsigned long long)deferred_n, (unsigned long long)(deferred_bytes >> 20),
                  dm_guest_file_active ? dm_guest_file_active() : 0);
             MLOG("[peak-ram] seq=%llu footprint_named=%lluMB unnamed_footprint=%lldMB "
-                 "unnamed_explained=guest-unity-heap+guest-pools+fmod+bundle-decompress+code+stacks+gpu-driver "
+                 "unnamed_explained=guest-heap+guest-pools+audio+decompress+code+stacks+gpu-driver "
                  "malloc_in_use=%lluMB malloc_allocated=%lluMB vm_proxy anon_rw=%lluMB file=%lluMB code_exec=%lluMB other=%lluMB "
                  "vm_walk_ms=%llu vm_stale=%llu vm_disabled=%d "
                  "c1_alloc_cumulative=%lluMB c1_exclusive_created=%llu shader_cache=%lu pso=%u "
@@ -1256,7 +1277,7 @@ static void dm_peak_watch_stat(unsigned long long frame) {
                      "fp_named_parts root_tex=%llu staging=%llu arenas=%llu c1_banks=%llu "
                      "counters shader_cache=%lu pso=%u pso_fail=%u texcache_registered=%llu archive_disk=%lluMB/%u quarantined=%llu "
                      "pool_accounting resident=%llu nonresident=%llu double_count_risk=guest-pages-in-footprint-and-metal "
-                     "unnamed_non_metal=%lldMB unnamed_explained=guest-unity-heap+guest-pools+fmod+bundle-decompress+code+stacks+gpu-driver counters_only=1 vm_walk=0 malloc_stats=0",
+                     "unnamed_non_metal=%lldMB unnamed_explained=guest-heap+guest-pools+audio+decompress+code+stacks+gpu-driver counters_only=1 vm_walk=0 malloc_stats=0",
                      (unsigned long long)ram_seq, (long long)(non_metal >> 20),
                      (unsigned long long)(fp >> 20), (unsigned long long)(gpu >> 20),
                      (unsigned long long)(root_tex >> 20),

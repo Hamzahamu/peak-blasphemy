@@ -1,0 +1,202 @@
+name: build black flag iphone11
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: weak Mac runner label
+        type: choice
+        default: macos-latest
+        options: [macos-latest, macos-15, macos-15-intel, macos-26, macos-26-intel, xcode-27]
+permissions:
+  contents: read
+concurrency:
+  group: black-flag-iphone11-build-${{ inputs.runner || 'macos-latest' }}
+  cancel-in-progress: false
+jobs:
+  prep:
+    # Linux prep: source-only scan and classic fetch proof. No private
+    # inputs in this job; nothing derived is uploaded as artifact.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: source-only scan and prep proof
+        run: |
+          uname -a; python3 --version
+          test -f dm/games/010044700DEB0000/game.tsv
+          test -f dm/games/010044700DEB0000/patches.py
+          test -f scripts/ci_mac_build.sh
+          python3 -c "import yaml; yaml.safe_load(open('.github/workflows/build-black-flag-iphone11.yml')); print('yaml ok')" || pip install pyyaml -q && python3 -c "import yaml; yaml.safe_load(open('.github/workflows/build-black-flag-iphone11.yml')); print('yaml ok')"
+          if git ls-files | grep -Ei '\.(ipa|nsp|xci|nsz|xcz|sav|forge|pck)$|(^|/)romfs\.(img|id)$|(^|/)(prod|title)\.keys$'; then echo 'private file tracked'; exit 1; fi
+          git fetch --depth 1 https://github.com/widmonstertony/nxnative.git b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14
+          echo prep-ok
+  build:
+    needs: prep
+    # One controlled build: Mac job only on manual dispatch (the
+    # Hithereniro account's Mac runners are blocked; the Hamzahamu fork
+    # route is the proven one, as with peak blasphemy).
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 350
+    env:
+      GAME: 010044700DEB0000
+      CLASSIC: b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: tools (weak Mac)
+        run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string || true; sysctl -n hw.ncpu hw.memsize || true; df -h / | tail -1
+          ls /Applications | grep -i xcode || true
+          XC=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | grep -viE 'release_candidate|beta' | sort -V | tail -1)
+          echo "selected Xcode: $XC"
+          test -n "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XC/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun -sdk iphoneos metal --version || { echo 'Metal Toolchain missing: downloading component'; xcodebuild -downloadComponent MetalToolchain; xcrun -sdk iphoneos metal --version; }
+          python3 --version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          command -v zstd >/dev/null || brew install zstd
+          python3 -m pip install --break-system-packages fonttools || python3 -m pip install fonttools
+      - name: inputs (private data repo, deploy key)
+        env:
+          DATA_DEPLOY_KEY: ${{ secrets.DATA_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/inputs" ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DATA_DEPLOY_KEY" > ~/.ssh/black_flag_data_key && chmod 600 ~/.ssh/black_flag_data_key
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/black_flag_data_key -o IdentitiesOnly=yes" \
+            git clone --depth 1 git@github.com:Hithereniro/black-flag-iphone11-data.git "$RUNNER_TEMP/data-repo"
+          cat "$RUNNER_TEMP/data-repo"/inputs.tar.gz.part-* > "$RUNNER_TEMP/inputs.tar.gz"
+          echo "48ead85fadc6cbd78aa158bfe2bfbb2dbd7a3b8b98b186b6cf31dca9ddad4d48  $RUNNER_TEMP/inputs.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/inputs.tar.gz" -C "$RUNNER_TEMP/inputs"
+          ls -la "$RUNNER_TEMP/inputs"
+          test ! -e "$RUNNER_TEMP/inputs/romfs.img"
+          test -z "$(find "$RUNNER_TEMP/inputs" -name romfs.img -print -quit)"
+          test -z "$(find "$RUNNER_TEMP/inputs" -name '*.keys' -print -quit)"
+      - name: classic engine export
+        run: |
+          git remote add classic https://github.com/widmonstertony/nxnative.git
+          git fetch --depth 1 classic "$CLASSIC"
+          ENGINE=$(python3 -c "import sys; sys.path.insert(0,'scripts'); from build_tonton_ios import classic_engine; from pathlib import Path; print(classic_engine(Path('$RUNNER_TEMP/engines')))" | tail -n 1)
+          echo "ENGINE=$ENGINE" >> "$GITHUB_ENV"
+          echo "engine: $ENGINE"
+          grep DMSH_CHAIN "$ENGINE/dm/gfx/nvn/dmsh_chain.h"
+      - name: stage profile tables
+        run: |
+          GD="$ENGINE/dm/games/$GAME"
+          mkdir -p "$GD"
+          cp "$RUNNER_TEMP/inputs/split/shader_map.tsv" "$RUNNER_TEMP/inputs/split/shader_facts.tsv" \
+             "$RUNNER_TEMP/inputs/split/shader_pairs.tsv" "$RUNNER_TEMP/inputs/split/pso_pairs.tsv" \
+             "$RUNNER_TEMP/inputs/split/geo_pairs.tsv" "$GD/"
+          cp dm/games/$GAME/game.tsv "$GD/game.tsv"
+          cp dm/games/$GAME/patches.py "$GD/patches.py"
+          wc -l "$GD/shader_map.tsv" "$GD/shader_pairs.tsv" "$GD/pso_pairs.tsv"
+          python3 - "$GD/shader_map.tsv" <<'PYEOF'
+          import collections, sys
+          rows = [l.split('\t') for l in open(sys.argv[1], encoding='utf-8') if not l.startswith('#') and l.strip()]
+          rows = [r for r in rows if r[0] != 'package']
+          print('shader_map rows', len(rows), dict(collections.Counter(r[0] for r in rows)))
+          assert len(rows) == 33147, len(rows)
+          print('[black-flag-coverage] census shaders=33147 pairs=recorded-in-shader_pairs pso_census=empty-not-claimable')
+          PYEOF
+      - name: classic shader build
+        run: |
+          mkdir -p "$RUNNER_TEMP/work/build/ios"
+          cd "$ENGINE"
+          python3 dm/gfx/tools/tool_lock.py --update-lock || true
+          python3 dm/gfx/tools/dmsh_chain.py --header || true
+          DM_GAME="$GAME" IOSOUT="$RUNNER_TEMP/work/build/ios/dmsh_b" DMSH_TARGETS=ios J=3 \
+            python3 dm/gfx/tools/dmsh_build.py "$RUNNER_TEMP/inputs/shader-pkg" "$RUNNER_TEMP/work/mac" \
+            > "$RUNNER_TEMP/dmsh.log" 2>&1 || { tail -60 "$RUNNER_TEMP/dmsh.log"; exit 1; }
+          tail -20 "$RUNNER_TEMP/dmsh.log"
+          ls "$RUNNER_TEMP/work/build/ios/dmsh_b"
+          ls "$RUNNER_TEMP/work/build/ios/dmsh_b"/b-* | wc -l
+          df -h / | tail -1
+      - name: build slim IPA (iPhone 11 defaults)
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          printf 'DM_OPMODE=0\nDM_PRESENT_FPS=30\nDM_LAUNCHER=0\nDM_SHOW_FPS=1\nDM_PSO_MTL4=0\nDM_NO_BC_ASTC=all\nDM_NVN_TBDR=1\nDM_PEAK_TOUCH=0\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_BAKE_CANONICAL=0\nDM_CENSUS_SHADERS=33147\nDM_TEXCACHE=0\nDM_GUEST_FILE=1\nDM_GUEST_FILE_CHUNK=256M\nDM_GUEST_FILE_MIN_FREE_GB=4\n' >> "$RUNNER_TEMP/inputs/env.txt"
+          cat "$RUNNER_TEMP/inputs/env.txt"
+          cd "$ENGINE/dm/ios"
+          GAME="$GAME" W="$RUNNER_TEMP/work" \
+          PATCHED="$RUNNER_TEMP/inputs/patched" \
+          ROMFS="$RUNNER_TEMP/inputs/shader-romfs" \
+          MSL_IOS="$RUNNER_TEMP/work/build/ios/dmsh_b" \
+          AOC= DM_IOS_RENDERER=legacy DM_IOS_DEPLOYMENT_TARGET=16.1 DM_LEGACY_TARGET=m2 \
+          DM_COPY_ROMFS=NO DM_DISPLAY_NAME="AC IV" DM_APP_VERSION=1.0.0 \
+          DM_LEGACY_MSL_CACHE="$RUNNER_TEMP/work/mac" \
+          DM_ENV_FILE="$RUNNER_TEMP/inputs/env.txt" \
+          DM_ROMFS_ID_FILE="$RUNNER_TEMP/inputs/romfs.id" \
+          DM_SHOW_FPS=1 \
+          bash tools/build_ipa.sh "$RUNNER_TEMP/out/ac-iv.ipa" \
+            > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
+          tail -30 "$RUNNER_TEMP/build_ipa.log"
+          ls -la "$RUNNER_TEMP/out"
+      - name: verify IPA (legacy, census, no romfs)
+        run: |
+          python3 - "$RUNNER_TEMP/out/ac-iv.ipa" <<'PYEOF'
+          import sys, zipfile, plistlib
+          z = zipfile.ZipFile(sys.argv[1]); names = z.namelist()
+          print('entries', len(names))
+          assert not any(n.endswith('romfs.img') for n in names)
+          ids=[n for n in names if n.endswith('/romfs.id')]; print('romfs.id',ids); assert ids, 'romfs.id missing'
+          rid = z.read(ids[0]).decode().strip(); print(rid)
+          assert rid == 'DMROMFSID1 title=010044700DEB0000 version=1.0.0 build=v0 size=11761811912 index=57cfcbd8fad6000d', rid
+          maps=[n for n in names if n.endswith('/dm/shader_map.tsv')]; assert maps
+          print('shader_map lines', z.read(maps[0]).count(b'\n'))
+          envs=[n for n in names if n.endswith('/dm/env.txt')]; assert envs
+          env = z.read(envs[0]).decode(); print(env)
+          for s in ('DM_NVN_API=53.209','DM_OPMODE=0','DM_BAKE=1','DM_BAKE_CANONICAL=0','DM_CENSUS_SHADERS=33147','DM_PEAK_TOUCH=0','DM_TEXCACHE=0','DM_GUEST_FILE=1'):
+              assert s in env, s
+          pl = [n for n in names if n.count('/')==2 and n.endswith('/Info.plist')][0]
+          info = plistlib.loads(z.read(pl))
+          print('display', info.get('CFBundleDisplayName'), 'minOS', info.get('MinimumOSVersion'))
+          assert info.get('MinimumOSVersion') == '16.1'
+          exe = [n for n in names if n.endswith('/DmIOS')][0]
+          data = z.read(exe)
+          for s in (b'[bake] whole-set enumeration', b'DM_BAKE', b'dm_bake_checkpoint.tsv',
+                    b'phys_footprint', b'[peak] t=', b'[peak-watch]', b'[peak-ram]',
+                    b'[peak-coverage]', b'category=shaders total=', b'no-pair-census-recorded',
+                    b'verdict=enumerated-set-built', b'storage-check-after-archive-load',
+                    b'building-skipped-storage-complete', b'checkpoint-never-truncated',
+                    b'single-log', b'DM_GUEST_FILE', b'guest_file=',
+                    b'flush-unlocked', b'runtime pipeline archive MISS'):
+              print(s, s in data); assert s in data, s
+          libs = [n for n in names if n.endswith('.metallib') or '/msl/b-' in n]
+          print('shader library entries', len(libs), libs[:5])
+          assert libs, 'no shader libraries packed'
+          print('verify ok')
+          PYEOF
+      - name: upload IPA to private data repo only
+        if: success()
+        run: |
+          ls -la "$RUNNER_TEMP/out"
+          shasum -a 256 "$RUNNER_TEMP/out/ac-iv.ipa" | tee "$RUNNER_TEMP/out/ac-iv.ipa.sha256"
+          cd "$RUNNER_TEMP/data-repo"
+          git config user.name black-flag-iphone11-ci
+          git config user.email black-flag-iphone11-ci@users.noreply.github.com
+          git checkout -B ipa-v1
+          rm -f ac-iv.ipa.part-* ac-iv.ipa.sha256 inputs.tar.gz.part-*
+          split -b 80m "$RUNNER_TEMP/out/ac-iv.ipa" ac-iv.ipa.part-
+          cp "$RUNNER_TEMP/out/ac-iv.ipa.sha256" .
+          ls -la ac-iv.ipa.part-*
+          git add ac-iv.ipa.part-* ac-iv.ipa.sha256
+          git commit -m "AC IV IPA parts (private)"
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/black_flag_data_key -o IdentitiesOnly=yes" \
+            git push -f origin ipa-v1
+      - name: upload logs (public artifact, logs only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: black-flag-iphone11-logs
+          path: |
+            ${{ runner.temp }}/dmsh.log
+            ${{ runner.temp }}/build_ipa.log
+          if-no-files-found: warn

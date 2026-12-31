@@ -1,15 +1,22 @@
-# peak blasphemy
+# black-flag-iphone11
 
-peak blasphemy is a personal iPhone 11 port project. This public repository holds source code, build workflow, and notes only.
+AC IV (Assassin's Creed The Rebel Collection, Black Flag program) iPhone 11
+port project. This public repository holds source code, build workflow, and
+notes only.
 
-Game data, IPA files, romfs files, keys, saves, and derived game inputs are never stored in this repository and are never uploaded to CI. Final builds are delivered privately.
+Game data, IPA files, romfs files, keys, saves, and derived game inputs are
+never stored in this repository. Derived inputs live only in a private data
+repository; final builds are delivered privately.
 
 ## Goal
 
-Make peak blasphemy feel like a simple phone game on iPhone 11: tap the icon, go straight into the game, use phone touch controls, open settings from a small in-game button, and let saves, settings, and shader/texture cache work automatically.
+The stock tool build requires Metal 4 and presents nothing on iPhone 11
+(A13). This project rebuilds from source on the legacy traditional-Metal
+renderer (no Metal 4), minimum iOS 16.1, Handheld default, 30 fps, upscale
+off, compact texture storage, first-launch bit-by-bit disk bake of the
+enumerated shader set with coverage logging, RAM accounting in a single
+watcher log, and stock phone touch controls.
 
-## Current state
-
-Legacy traditional-Metal source path (no Metal 4), iOS 16.1, handheld default, BC textures transcoded to ASTC 4x4, every shader/pipeline built once on first launch and saved to a resumable disk cache, phone touch controls, cheap capped logs. Acceptance target: RAM peak under 1.5 GB on iPhone 11. No iPhone 11 working claim is made until an on-device test with screenshot or video plus log proves it.
-
-See `docs/PLAN.md`.
+No iPhone 11 working claim is made until an on-device test with screenshot
+or video plus log proves it. The pipeline pair census is not yet recorded,
+so all-pipelines bake coverage is not claimed.

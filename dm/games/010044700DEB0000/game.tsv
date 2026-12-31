@@ -1,0 +1,49 @@
+# AC IV (Assassin's Creed The Rebel Collection, Black Flag program; Switch 1.0.0 = v0).
+# Format: see dm/games/game.py. Scimitar forge v27, Havok, Wwise, SDK 8.2.0, NVN.
+# Provisional profile from the 2026-12-31 extraction survey (identity exact vs the
+# stock tool IPA); depth_mode and heap size are unrecorded, see notes below.
+
+# ---- Identity ----
+title_id	010044700DEB0000
+program_id	010044700DEB0000
+
+# ---- App ----
+name	AC IV
+ipa	ac-iv.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=85f5d5ab6187f60289071e09d41163e2	sdk=3ae34e689d7a35f13cbf42bfd672af8b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	DataNX_CaribbeanSea.forge
+zip_store	.bik:.bk2:.forge:.pck:.metallib
+
+# ---- Memory ----
+# NPDM: sys_resource 0 (no virtual address memory). Main imports
+# nn::os::SetMemoryHeapSize and nn::mem::StandardAllocator, so profile_guess
+# gives the 4 GB block below with a ~3.29 GB guest pool. The heap the game
+# actually asks for is unknown (Mac heap check not run); on a 4 GB iPhone 11
+# this pool is the central RAM risk, accounted in the watcher log first.
+sys_resource	0x0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Graphics ----
+# depth_mode unrecorded: no nvnDeviceSetDepthMode call has been observed for
+# this title, so the engine default (gl) stands until a Mac/device log proves
+# otherwise. DM_NVN_API=53.209 is baked via private inputs env.txt (the movie
+# player requires exactly that API).
+
+# ---- Shader split ----
+# BNSH / BAHS material templates in /DataNX.forge (Scimitar v27) plus main.
+# Census from the stock IPA shader_map.tsv: 33,147 shaders. The PSO pair
+# census is empty (provisional), so all-pipelines bake coverage is not
+# claimable until pairs are recorded.
+shader_groups	/dlc_1/=dlc1 /dlc_2/=dlc2 /dlc_10/=dlc10 /sounddata/=sounddata /videos/=videos
+shader_note	Assassin's Creed® The Rebel Collection shaders
