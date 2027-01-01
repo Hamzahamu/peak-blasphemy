@@ -1,5 +1,8 @@
 name: probe mac runner
 on:
+  push:
+    branches: [black-flag-iphone11]
+    paths: ['.github/workflows/probe-mac.yml']
   workflow_dispatch:
     inputs:
       runner:
