@@ -1,0 +1,21 @@
+name: probe mac runner
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: weak Mac runner label
+        type: choice
+        default: macos-latest
+        options: [macos-latest, macos-15, macos-15-intel, macos-26, macos-26-intel, xcode-27]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 10
+    steps:
+      - run: |
+          echo probe-ok
+          uname -a
+          sw_vers
+          xcodebuild -version || true

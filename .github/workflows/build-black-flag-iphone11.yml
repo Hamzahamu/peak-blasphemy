@@ -66,7 +66,7 @@ jobs:
           python3 -m pip install --break-system-packages fonttools || python3 -m pip install fonttools
       - name: inputs (private data repo, deploy key)
         env:
-          DATA_DEPLOY_KEY: ${{ secrets.DATA_DEPLOY_KEY }}
+          DATA_DEPLOY_KEY: ${{ secrets.BLACK_FLAG_DATA_DEPLOY_KEY }}
         run: |
           mkdir -p "$RUNNER_TEMP/inputs" ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$DATA_DEPLOY_KEY" > ~/.ssh/black_flag_data_key && chmod 600 ~/.ssh/black_flag_data_key
