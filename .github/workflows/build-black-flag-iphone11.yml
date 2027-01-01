@@ -100,6 +100,9 @@ jobs:
           # classic dmsh_build requires the conflicts table; the Black Flag
           # split has 33147 unique keys and no conflicts, so empty is exact.
           : > "$GD/shader_map.tsv.conflicts.tsv"
+          # classic build_ipa copies pso_manifest.tsv unconditionally;
+          # no pair census is recorded yet, so the prewarm list is empty.
+          printf '# prewarm list: none recorded yet (PSO pair census empty)\n' > "$GD/pso_manifest.tsv"
           wc -l "$GD/shader_map.tsv" "$GD/shader_pairs.tsv" "$GD/pso_pairs.tsv"
           python3 - "$GD/shader_map.tsv" <<'PYEOF'
           import collections, sys
