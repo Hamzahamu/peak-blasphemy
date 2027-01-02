@@ -62,8 +62,230 @@ int dm_bake_enabled(void) {
     const char *e = getenv("DM_BAKE");
     return !(e && !strcmp(e, "0"));
 }
+
+// ---- slim shader pack (Black Flag route 2, Hamza order 2027-01-02:
+// IPA in the 100 MB range, shader libraries built on first launch to
+// disk and reused, like peak). The fat IPA stored 72,976 metallibs
+// uncompressed (1.58 GB of 1.75 GB); only 50,181 unique blobs exist in
+// the whole msl tree (468 MB raw). scripts/pack_slim_msl.py dedupes by
+// SHA-256 and ships one raw-deflate pack (DmIOS.app/msl.pack) plus
+// dm/msl_manifest.tsv. First launch stream-inflates the pack bit by
+// bit into Documents/dm_msl/b-<chain>, verifies every blob hash,
+// hard-links duplicate names (copy fallback), writes the
+// .slim-complete marker last, and points DM_MSL_DIR there before
+// shmap_load. Later launches check the marker against the pack hash
+// and skip unpacking (storage-complete). The unpacked tree is
+// byte-identical to the fat IPA's msl tree; the bake below then runs
+// unchanged. No pack in the bundle (peak builds) = no-op exactly.
+#include <compression.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+__asm__(".linker_option \"-lcompression\"");
+
+static NSString *dm_slim_sha256_hex(NSData *data) {
+    unsigned char h[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, h);
+    NSMutableString *s = [NSMutableString stringWithCapacity:64];
+    for (unsigned i = 0; i < sizeof h; i++) [s appendFormat:@"%02x", h[i]];
+    return s;
+}
+static BOOL dm_slim_file_ok(NSString *path, unsigned long long len, NSString *sha) {
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    if (!attrs || attrs.fileSize != len) return NO;
+    NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    return d && [dm_slim_sha256_hex(d) isEqualToString:sha];
+}
+
+static void dm_slim_msl_ensure(void) {
+    const char *env = getenv("DM_SLIM_MSL");
+    if (!env || !strcmp(env, "0")) return;
+    NSString *pack_path = exe_rel("msl.pack");
+    NSString *manifest_path = exe_rel("dm/msl_manifest.tsv");
+    if (!pack_path || ![NSFileManager.defaultManager fileExistsAtPath:pack_path] ||
+        ![NSFileManager.defaultManager fileExistsAtPath:manifest_path]) {
+        MLOG("[RED] [slim] DM_SLIM_MSL set but pack/manifest missing in bundle");
+        return;
+    }
+    NSString *mtxt = [NSString stringWithContentsOfFile:manifest_path
+                                               encoding:NSUTF8StringEncoding error:nil];
+    if (!mtxt) { MLOG("[RED] [slim] manifest unreadable"); return; }
+    NSString *chain = nil, *pack_sha = nil;
+    NSMutableArray<NSNumber *> *blob_len = [NSMutableArray array];
+    NSMutableArray<NSString *> *blob_sha = [NSMutableArray array];
+    NSMutableArray<NSMutableArray<NSString *> *> *blob_names = [NSMutableArray array];
+    unsigned long long unique_raw = 0;
+    for (NSString *line in [mtxt componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"# chain "]) chain = [line substringFromIndex:8];
+        else if ([line hasPrefix:@"# pack_sha256 "]) pack_sha = [line substringFromIndex:14];
+        else if ([line hasPrefix:@"B\t"]) {
+            NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+            if (c.count < 4) continue;
+            while (blob_len.count <= (NSUInteger)c[1].integerValue) {
+                [blob_len addObject:@0]; [blob_sha addObject:@""]; [blob_names addObject:[NSMutableArray array]];
+            }
+            blob_len[c[1].integerValue] = @(c[2].longLongValue);
+            blob_sha[c[1].integerValue] = c[3];
+            unique_raw += (unsigned long long)c[2].longLongValue;
+        } else if ([line hasPrefix:@"F\t"]) {
+            NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+            if (c.count < 3 || (NSUInteger)c[1].integerValue >= blob_names.count) continue;
+            [blob_names[c[1].integerValue] addObject:c[2]];
+        }
+    }
+    if (!chain || !pack_sha || !blob_len.count) {
+        MLOG("[RED] [slim] manifest incomplete chain=%s blobs=%lu",
+             chain.UTF8String ?: "-", (unsigned long)blob_len.count);
+        return;
+    }
+    const char *save = getenv("DM_SAVE");
+    NSString *docs = save && *save ? [@(save) stringByDeletingLastPathComponent]
+        : NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs) { MLOG("[RED] [slim] no Documents path"); return; }
+    NSString *root = [docs stringByAppendingPathComponent:@"dm_msl"];
+    NSString *dir = [root stringByAppendingPathComponent:chain];
+    NSString *marker = [dir stringByAppendingPathComponent:@".slim-complete"];
+    NSString *marker_txt = [NSString stringWithContentsOfFile:marker
+                                                     encoding:NSUTF8StringEncoding error:nil];
+    NSUInteger file_count = 0;
+    for (NSArray *names in blob_names) file_count += names.count;
+    if (marker_txt && [marker_txt containsString:pack_sha] &&
+        [NSFileManager.defaultManager fileExistsAtPath:dir]) {
+        setenv("DM_MSL_DIR", root.UTF8String, 1);
+        MLOG("[slim] unpack-skipped-storage-complete chain=%s blobs=%lu files=%lu dir=%s",
+             chain.UTF8String, (unsigned long)blob_len.count,
+             (unsigned long)file_count, dir.UTF8String);
+        return;
+    }
+    NSDictionary *fs = [NSFileManager.defaultManager attributesOfFileSystemForPath:docs error:nil];
+    unsigned long long free_bytes = [fs[NSFileSystemFreeSize] unsignedLongLongValue];
+    if (free_bytes && free_bytes < unique_raw + (256ull << 20)) {
+        MLOG("[RED] [slim] not enough free space: free=%lluMB need=%lluMB",
+             free_bytes >> 20, (unique_raw + (256ull << 20)) >> 20);
+        return;
+    }
+    uint64_t t0 = bp_now();
+    MLOG("[slim] first-launch unpack start chain=%s blobs=%lu files=%lu unique_raw=%lluMB free=%lluMB",
+         chain.UTF8String, (unsigned long)blob_len.count, (unsigned long)file_count,
+         unique_raw >> 20, free_bytes >> 20);
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableSet<NSString *> *dirs = [NSMutableSet set];
+    for (NSArray<NSString *> *names in blob_names)
+        for (NSString *name in names) {
+            NSString *parent = [name stringByDeletingLastPathComponent];
+            if (parent.length && ![dirs containsObject:parent]) {
+                [dirs addObject:parent];
+                [NSFileManager.defaultManager
+                    createDirectoryAtPath:[dir stringByAppendingPathComponent:parent]
+                    withIntermediateDirectories:YES attributes:nil error:nil];
+            }
+        }
+    FILE *pack = fopen(pack_path.UTF8String, "rb");
+    if (!pack) { MLOG("[RED] [slim] pack open failed: %s", strerror(errno)); return; }
+    compression_stream stream;
+    memset(&stream, 0, sizeof stream);
+    if (compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) != COMPRESSION_STATUS_OK) {
+        MLOG("[RED] [slim] inflate init failed"); fclose(pack); return;
+    }
+    static uint8_t inbuf[1 << 18], outbuf[1 << 18];
+    stream.src_ptr = inbuf; stream.src_size = 0;
+    BOOL ok = YES;
+    unsigned long long written = 0;
+    for (NSUInteger bi = 0; bi < blob_len.count && ok; bi++) {
+        @autoreleasepool {
+            unsigned long long len = blob_len[bi].unsignedLongLongValue;
+            NSString *sha = blob_sha[bi];
+            NSArray<NSString *> *names = blob_names[bi];
+            NSString *first = names.count ? [dir stringByAppendingPathComponent:names[0]] : nil;
+            BOOL have = first && dm_slim_file_ok(first, len, sha);
+            NSString *tmp = [dir stringByAppendingPathComponent:@".slim-blob.tmp"];
+            FILE *out = NULL;
+            if (!have && first) {
+                out = fopen(tmp.UTF8String, "wb");
+                if (!out) { MLOG("[RED] [slim] blob tmp open failed: %s", strerror(errno)); ok = NO; break; }
+            }
+            CC_SHA256_CTX hash; CC_SHA256_Init(&hash);
+            unsigned long long left = len;
+            while (left > 0) {
+                if (stream.src_size == 0) {
+                    stream.src_size = fread(inbuf, 1, sizeof inbuf, pack);
+                    stream.src_ptr = inbuf;
+                    if (stream.src_size == 0) { MLOG("[RED] [slim] pack truncated at blob %lu", (unsigned long)bi); ok = NO; break; }
+                }
+                stream.dst_ptr = outbuf;
+                stream.dst_size = (size_t)MIN((unsigned long long)sizeof outbuf, left);
+                size_t dst_before = stream.dst_size;
+                compression_status st = compression_stream_process(&stream, 0);
+                size_t produced = dst_before - stream.dst_size;
+                if (produced) {
+                    CC_SHA256_Update(&hash, outbuf, (CC_LONG)produced);
+                    if (out && fwrite(outbuf, 1, produced, out) != produced) {
+                        MLOG("[RED] [slim] blob write failed: %s", strerror(errno)); ok = NO; break;
+                    }
+                    left -= produced;
+                }
+                if (st == COMPRESSION_STATUS_ERROR) { MLOG("[RED] [slim] inflate error at blob %lu", (unsigned long)bi); ok = NO; break; }
+                if (st == COMPRESSION_STATUS_END && left > 0) { MLOG("[RED] [slim] pack ended early at blob %lu", (unsigned long)bi); ok = NO; break; }
+            }
+            if (out) { fflush(out); fclose(out); }
+            if (!ok) break;
+            unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256_Final(digest, &hash);
+            NSMutableString *got = [NSMutableString stringWithCapacity:64];
+            for (unsigned i = 0; i < sizeof digest; i++) [got appendFormat:@"%02x", digest[i]];
+            if (![got isEqualToString:sha]) {
+                MLOG("[RED] [slim] blob %lu hash mismatch", (unsigned long)bi); ok = NO; break;
+            }
+            if (!have && first) {
+                unlink(first.UTF8String);
+                if (rename(tmp.UTF8String, first.UTF8String)) {
+                    MLOG("[RED] [slim] blob rename failed: %s", strerror(errno)); ok = NO; break;
+                }
+                written += len;
+            }
+            for (NSUInteger ni = 1; ni < names.count; ni++) {
+                NSString *dst = [dir stringByAppendingPathComponent:names[ni]];
+                NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:dst error:nil];
+                if (attrs && attrs.fileSize == len) continue;
+                unlink(dst.UTF8String);
+                if (link(first.UTF8String, dst.UTF8String) &&
+                    ![NSFileManager.defaultManager copyItemAtPath:first toPath:dst error:nil]) {
+                    MLOG("[RED] [slim] link/copy failed for %s: %s", names[ni].UTF8String, strerror(errno));
+                    ok = NO; break;
+                }
+            }
+            if ((bi + 1) % 4096 == 0)
+                MLOG("[slim] unpack progress blobs=%lu/%lu written=%lluMB elapsed=%.1fs",
+                     (unsigned long)(bi + 1), (unsigned long)blob_len.count,
+                     written >> 20, (bp_now() - t0) / 1e9);
+        }
+    }
+    compression_stream_destroy(&stream);
+    fclose(pack);
+    if (!ok) {
+        MLOG("[RED] [slim] unpack incomplete; marker not written, next launch resumes");
+        return;
+    }
+    NSString *marker_body = [NSString stringWithFormat:@"%@\nblobs=%lu files=%lu unique_raw=%llu\n",
+        pack_sha, (unsigned long)blob_len.count, (unsigned long)file_count, unique_raw];
+    NSString *marker_tmp = [marker stringByAppendingString:@".tmp"];
+    [marker_body writeToFile:marker_tmp atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    int fd = open(marker_tmp.UTF8String, O_RDONLY);
+    if (fd >= 0) { fsync(fd); close(fd); }
+    rename(marker_tmp.UTF8String, marker.UTF8String);
+    setenv("DM_MSL_DIR", root.UTF8String, 1);
+    MLOG("[slim] unpack-complete-storage-complete chain=%s blobs=%lu files=%lu written=%lluMB elapsed=%.1fs dir=%s",
+         chain.UTF8String, (unsigned long)blob_len.count, (unsigned long)file_count,
+         written >> 20, (bp_now() - t0) / 1e9, dir.UTF8String);
+}
+
 static _Atomic int g_bake_armed;
-static void dm_bake_arm(void) { atomic_store(&g_bake_armed, dm_bake_enabled()); }
+static void dm_bake_arm(void) {
+    dm_slim_msl_ensure();   // slim pack unpack before shmap_load, bake or not
+    atomic_store(&g_bake_armed, dm_bake_enabled());
+}
 // Runtime pipeline coverage (Hamza order 2026-12-28): after the
 // first-launch gate, any pipeline archive miss during gameplay is a
 // coverage failure, logged with identity (pair keys + formats +

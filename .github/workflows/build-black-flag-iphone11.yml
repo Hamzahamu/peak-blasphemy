@@ -128,7 +128,7 @@ jobs:
       - name: build slim IPA (iPhone 11 defaults)
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          printf 'DM_OPMODE=0\nDM_PRESENT_FPS=30\nDM_LAUNCHER=0\nDM_SHOW_FPS=1\nDM_PSO_MTL4=0\nDM_NO_BC_ASTC=all\nDM_NVN_TBDR=1\nDM_PEAK_TOUCH=0\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_BAKE_CANONICAL=0\nDM_CENSUS_SHADERS=33147\nDM_TEXCACHE=0\nDM_GUEST_FILE=1\nDM_GUEST_FILE_CHUNK=256M\nDM_GUEST_FILE_MIN_FREE_GB=4\n' >> "$RUNNER_TEMP/inputs/env.txt"
+          printf 'DM_OPMODE=0\nDM_PRESENT_FPS=30\nDM_LAUNCHER=0\nDM_SHOW_FPS=1\nDM_PSO_MTL4=0\nDM_NO_BC_ASTC=all\nDM_NVN_TBDR=1\nDM_PEAK_TOUCH=0\nDM_PEAK_LOG=1\nDM_BAKE=1\nDM_BAKE_CANONICAL=0\nDM_CENSUS_SHADERS=33147\nDM_TEXCACHE=0\nDM_GUEST_FILE=1\nDM_GUEST_FILE_CHUNK=256M\nDM_GUEST_FILE_MIN_FREE_GB=4\nDM_SLIM_MSL=1\n' >> "$RUNNER_TEMP/inputs/env.txt"
           cat "$RUNNER_TEMP/inputs/env.txt"
           cd "$ENGINE/dm/ios"
           GAME="$GAME" W="$RUNNER_TEMP/work" \
@@ -145,6 +145,17 @@ jobs:
             > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
           tail -30 "$RUNNER_TEMP/build_ipa.log"
           ls -la "$RUNNER_TEMP/out"
+      - name: repack slim IPA (route 2, 100 MB range)
+        run: |
+          # Fat IPA stores 72,976 metallibs uncompressed (1.58 GB of
+          # 1.75 GB); dedupe the whole msl tree by SHA-256 into one
+          # deflate pack + manifest. First launch unpacks it to
+          # Documents/dm_msl byte-identical, then the bake runs as
+          # before. No quality/resolution/texture cut.
+          mv "$RUNNER_TEMP/out/ac-iv.ipa" "$RUNNER_TEMP/out/ac-iv-fat.ipa"
+          python3 scripts/pack_slim_msl.py "$RUNNER_TEMP/out/ac-iv-fat.ipa" "$RUNNER_TEMP/out/ac-iv.ipa" | tee "$RUNNER_TEMP/slim-stats.json"
+          ls -la "$RUNNER_TEMP/out"
+          rm -f "$RUNNER_TEMP/out/ac-iv-fat.ipa"
       - name: verify IPA (legacy, census, no romfs)
         run: |
           python3 - "$RUNNER_TEMP/out/ac-iv.ipa" <<'PYEOF'
@@ -159,7 +170,7 @@ jobs:
           print('shader_map lines', z.read(maps[0]).count(b'\n'))
           envs=[n for n in names if n.endswith('/dm/env.txt')]; assert envs
           env = z.read(envs[0]).decode(); print(env)
-          for s in ('DM_NVN_API=53.209','DM_OPMODE=0','DM_BAKE=1','DM_BAKE_CANONICAL=0','DM_CENSUS_SHADERS=33147','DM_PEAK_TOUCH=0','DM_TEXCACHE=0','DM_GUEST_FILE=1'):
+          for s in ('DM_NVN_API=53.209','DM_OPMODE=0','DM_BAKE=1','DM_BAKE_CANONICAL=0','DM_CENSUS_SHADERS=33147','DM_PEAK_TOUCH=0','DM_TEXCACHE=0','DM_GUEST_FILE=1','DM_SLIM_MSL=1'):
               assert s in env, s
           pl = [n for n in names if n.count('/')==2 and n.endswith('/Info.plist')][0]
           info = plistlib.loads(z.read(pl))
@@ -173,11 +184,25 @@ jobs:
                     b'verdict=enumerated-set-built', b'storage-check-after-archive-load',
                     b'building-skipped-storage-complete', b'checkpoint-never-truncated',
                     b'single-log', b'DM_GUEST_FILE', b'guest_file=',
-                    b'flush-unlocked', b'runtime pipeline archive MISS'):
+                    b'flush-unlocked', b'runtime pipeline archive MISS',
+                    b'[slim] first-launch unpack start',
+                    b'[slim] unpack-skipped-storage-complete',
+                    b'[slim] unpack-complete-storage-complete',
+                    b'DM_SLIM_MSL', b'msl.pack', b'msl_manifest.tsv'):
               print(s, s in data); assert s in data, s
           libs = [n for n in names if n.endswith('.metallib') or '/msl/b-' in n]
-          print('shader library entries', len(libs), libs[:5])
-          assert libs, 'no shader libraries packed'
+          print('compiled shader library entries in slim IPA', len(libs))
+          assert not libs, 'slim IPA must carry no compiled shader libraries'
+          packs = [n for n in names if n.endswith('/msl.pack')]
+          mans = [n for n in names if n.endswith('/dm/msl_manifest.tsv')]
+          assert packs and mans, 'slim pack/manifest missing'
+          man = z.read(mans[0]).decode()
+          print([l for l in man.splitlines() if l.startswith('#')])
+          assert '# files 128490' in man and '# blobs 50181' in man, 'slim census mismatch'
+          import os
+          size = os.path.getsize(sys.argv[1])
+          print('slim IPA bytes', size)
+          assert 90_000_000 <= size < 200_000_000, f'slim IPA out of 100 MB range: {size}'
           print('verify ok')
           PYEOF
       - name: upload IPA to private data repo only
@@ -205,4 +230,5 @@ jobs:
           path: |
             ${{ runner.temp }}/dmsh.log
             ${{ runner.temp }}/build_ipa.log
+            ${{ runner.temp }}/slim-stats.json
           if-no-files-found: warn
