@@ -34,6 +34,13 @@ static CALayer *pk_img[PK_N], *pk_stick_base_img, *pk_stick_knob_img;
 static NSString *const pk_img_name[PK_N] = { @"attack", @"jump", @"flask", @"interact",
     @"inventory", nil, @"map", @"prayer", @"range", @"parry", @"dash" };
 static CATextLayer *pk_lab[PK_N];
+// Tiny pad badge (Hamza order, style from his screenshot): small white
+// pill at the top-right corner of each literal icon, black bold text
+// naming the actual pad control it sends. Follows drag/resize/light.
+static CAShapeLayer *pk_badge_bg[PK_N], *pk_stick_badge_bg;
+static CATextLayer *pk_badge[PK_N], *pk_stick_badge;
+static NSString *const pk_badge_text[PK_N] = { @"Y", @"B", @"X", @"↑",
+    @"A", @"+", @"−", @"L", @"R", @"ZL", @"ZR" };
 static CAShapeLayer *pk_ring, *pk_knob, *pk_dpad[4], *pk_dpad_icon[4];
 static BOOL pk_layers_ready;
 static CGPoint pk_stick_origin, pk_stick_now, pk_cam_last;
@@ -130,6 +137,19 @@ static int pk_menu_gen;
         [_controls addSublayer:l];
     }
     LOG("[peak-touch] b1-literal icons loaded from private bundle");
+    for (int i = 0; i < PK_N; i++) {
+        pk_badge_bg[i] = shape(_controls);
+        pk_badge_bg[i].fillColor = [UIColor colorWithWhite:1 alpha:0.96].CGColor;
+        pk_badge_bg[i].strokeColor = NULL; pk_badge_bg[i].shadowOpacity = 0;
+        pk_badge[i] = label(_controls, pk_badge_text[i]);
+        pk_badge[i].foregroundColor = [UIColor blackColor].CGColor;
+    }
+    pk_stick_badge_bg = shape(_controls);
+    pk_stick_badge_bg.fillColor = [UIColor colorWithWhite:1 alpha:0.96].CGColor;
+    pk_stick_badge_bg.strokeColor = NULL; pk_stick_badge_bg.shadowOpacity = 0;
+    pk_stick_badge = label(_controls, @"L");
+    pk_stick_badge.foregroundColor = [UIColor blackColor].CGColor;
+    LOG("[peak-touch] peak-pad-badge white pill top-right Y/B/X/up/A/plus/minus/L/R/ZL/ZR stick-L");
     pk_panel = shape(_controls); pk_done_bg = shape(_controls); pk_reset_bg = shape(_controls);
     pk_slider_track = shape(_controls); pk_slider_knob = shape(_controls);
     pk_light_track = shape(_controls); pk_light_knob = shape(_controls);
@@ -271,6 +291,27 @@ static CGPathRef pkCircle(CGPoint c, CGFloat r) {
     CFRelease(f);
 }
 
+- (void)pkPlaceBadge:(CAShapeLayer *)bg text:(CATextLayer *)t
+              center:(CGPoint)c radius:(CGFloat)r {
+    CGFloat u = self.u;
+    CGFloat fs = fmax(8 * u, r * 0.42);  // scales with per-button/global resize
+    CTFontRef f = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem, fs, NULL);
+    t.font = f; t.fontSize = fs;
+    CGFloat th = CTFontGetAscent(f) + CTFontGetDescent(f);
+    CFRelease(f);
+    CGFloat w = fs * (0.62 * (CGFloat)((NSString *)t.string).length + 0.62);
+    CGFloat h = fs * 1.3;
+    // Top-right corner overlapping the ring edge, as in Hamza's screenshot.
+    CGPoint bc = CGPointMake(c.x + r * 0.74, c.y - r * 0.74);
+    bc.x = fmin(fmax(bc.x, w / 2), fmax(w / 2, self.bounds.size.width - w / 2));
+    bc.y = fmin(fmax(bc.y, h / 2), fmax(h / 2, self.bounds.size.height - h / 2));
+    CGRect br = CGRectMake(bc.x - w / 2, bc.y - h / 2, w, h);
+    CGPathRef bp = CGPathCreateWithRoundedRect(br, h * 0.34, h * 0.34, NULL);
+    bg.path = bp; bg.shadowPath = bp; CGPathRelease(bp);
+    bg.opacity = t.opacity = pk_opacity;
+    t.frame = CGRectMake(br.origin.x, bc.y - th / 2, w, th);
+}
+
 // B1-style drawn icons (gold vector, no extracted assets, no names
 // except MENU): sword=ATK arrow=JUMP plus=HEAL door=USE bag=OK
 // map=Minus hands=L shield=ZL swirl=R dash-figure=ZR.
@@ -357,6 +398,7 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
         pk_img[i].hidden = (i == PK_MENU);
         pk_img[i].opacity = pk_opacity;
         [self pkPlaceLabel:pk_lab[i] center:c size:(r > 28 * u ? 15 : 12) * u * (pk_btn_scale[i] ? pk_btn_scale[i] : 1)];
+        [self pkPlaceBadge:pk_badge_bg[i] text:pk_badge[i] center:c radius:r];
     }
     // Small D-pad: four arm wedges around its centre.
     CGPoint dc = [self pkDpadCenter]; CGFloat dr = [self pkDpadR];
@@ -380,6 +422,7 @@ static CGPathRef pkIconPath(int i, CGPoint c, CGFloat rad) {
     CGFloat sr = [self pkStickR];
     pk_stick_base_img.frame = CGRectMake(home.x - sr, home.y - sr, 2 * sr, 2 * sr);
     pk_stick_base_img.opacity = pk_opacity;
+    [self pkPlaceBadge:pk_stick_badge_bg text:pk_stick_badge center:home radius:sr];
     CGPathRef rp = pkCircle(home, [self pkStickR]);
     pk_ring.path = rp; pk_ring.shadowPath = rp; CGPathRelease(rp);
     CGFloat k = 25 * u * pk_scale * pk_stick_scale;
