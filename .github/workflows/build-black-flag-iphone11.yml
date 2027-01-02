@@ -198,7 +198,14 @@ jobs:
           assert packs and mans, 'slim pack/manifest missing'
           man = z.read(mans[0]).decode()
           print([l for l in man.splitlines() if l.startswith('#')])
-          assert '# files 128490' in man and '# blobs 50181' in man, 'slim census mismatch'
+          # File census is exact; unique-blob count can move by a
+          # blob or two between dmsh rebuilds (run 53261752502:
+          # 50182 vs 50181 from the fat IPA, same 128490 files).
+          hdr = dict(l[2:].split(' ', 1) for l in man.splitlines()
+                     if l.startswith('# ') and ' ' in l[2:])
+          assert hdr.get('files') == '128490', hdr
+          assert 50000 <= int(hdr.get('blobs', '0')) <= 50300, hdr
+          assert hdr.get('raw_bytes') == '2379376111', hdr
           import os
           size = os.path.getsize(sys.argv[1])
           print('slim IPA bytes', size)
